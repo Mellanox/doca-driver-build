@@ -31,7 +31,81 @@ import (
 	"github.com/Mellanox/doca-driver-build/entrypoint/internal/config"
 	"github.com/Mellanox/doca-driver-build/entrypoint/internal/constants"
 	cmdMockPkg "github.com/Mellanox/doca-driver-build/entrypoint/internal/utils/cmd/mocks"
+	"github.com/Mellanox/doca-driver-build/entrypoint/internal/utils/doca"
 )
+
+const testKernelVer = "5.14.0-687.13.1.el9_8.x86_64"
+
+func testConfig(t *testing.T, sharedDir string) config.Config {
+	t.Helper()
+	return config.Config{
+		DtkOcpStartCompileFlag:  filepath.Join(sharedDir, "dtk_start_compile"),
+		DtkOcpDoneCompileFlag:   filepath.Join(sharedDir, "dtk_done_compile"),
+		DtkOcpCompiledDriverVer: "1.0.0",
+		DtkOcpNicSharedDir:      sharedDir,
+		DtkOcpKernelVer:         testKernelVer,
+		DtkOcpDistro:            "rhel9.8",
+	}
+}
+
+// stageStubTooling writes the files the driver container would have put on the shared
+// volume, so the sidecar has something to install.
+func stageStubTooling(t *testing.T, sharedDir string) {
+	t.Helper()
+
+	depsDir := filepath.Join(sharedDir, constants.DtkBuildDepsDirName)
+	assert.NoError(t, os.MkdirAll(depsDir, 0o755))
+	for _, rpm := range []string{
+		"createrepo_c-0.20.1.x86_64.rpm",
+		"createrepo_c-libs-0.20.1.x86_64.rpm",
+		"kernel-abi-stablelists-5.14.0.noarch.rpm",
+	} {
+		assert.NoError(t, os.WriteFile(filepath.Join(depsDir, rpm), nil, 0o644))
+	}
+
+	toolsDir := filepath.Join(sharedDir, constants.DtkToolsDirName)
+	assert.NoError(t, os.MkdirAll(filepath.Join(toolsDir, "resources"), 0o755))
+}
+
+// expectToolingInstall mocks the staging step. createrepoErr and abiErr control whether the
+// sidecar already has createrepo and kernel-abi-stablelists, which decides which of the
+// staged RPMs get installed.
+func expectToolingInstall(cmdMock *cmdMockPkg.Interface, sharedDir string, createrepoErr, abiErr error) {
+	cmdMock.EXPECT().RunCommand(mock.Anything, "rpm", "-q", "--whatprovides", "createrepo").
+		Return("", "", createrepoErr)
+	cmdMock.EXPECT().RunCommand(mock.Anything, "rpm", "-q", "--whatprovides", "kernel-abi-stablelists").
+		Return("", "", abiErr)
+
+	depsDir := filepath.Join(sharedDir, constants.DtkBuildDepsDirName)
+	var install []string
+	if createrepoErr != nil {
+		install = append(install,
+			filepath.Join(depsDir, "createrepo_c-0.20.1.x86_64.rpm"),
+			filepath.Join(depsDir, "createrepo_c-libs-0.20.1.x86_64.rpm"))
+	}
+	if abiErr != nil {
+		install = append(install, filepath.Join(depsDir, "kernel-abi-stablelists-5.14.0.noarch.rpm"))
+	}
+	if len(install) > 0 {
+		args := []interface{}{"-Uvh", "--replacepkgs"}
+		for _, rpm := range install {
+			args = append(args, rpm)
+		}
+		cmdMock.EXPECT().RunCommand(mock.Anything, "rpm", args...).Return("", "", nil)
+	}
+
+	cmdMock.EXPECT().RunCommand(mock.Anything, "mkdir", "-p", doca.ResourcesDir).Return("", "", nil)
+
+	stagedTools := filepath.Join(sharedDir, constants.DtkToolsDirName)
+	for _, dest := range doca.StagedFiles {
+		rel, err := filepath.Rel(doca.ToolsDir, dest)
+		if err != nil {
+			panic(err)
+		}
+		cmdMock.EXPECT().RunCommand(mock.Anything, "install", "-m", "0755",
+			filepath.Join(stagedTools, rel), dest).Return("", "", nil)
+	}
+}
 
 // useBootID points BootID at a temp file holding id and returns id.
 func useBootID(t *testing.T, id string) string {
@@ -44,28 +118,17 @@ func useBootID(t *testing.T, id string) string {
 	return id
 }
 
-// fakeRPM creates RPMS/redhat-release-x/x86_64/a.rpm under srcDir.
-func fakeRPM(t *testing.T, srcDir string) {
+// fakeRPM creates a built RPM in the packages directory the sidecar harvests into.
+func fakeRPM(t *testing.T, sharedDir string) {
 	t.Helper()
-	dir := filepath.Join(srcDir, "RPMS", "redhat-release-9.8", "x86_64")
+	dir := PackagesDir(sharedDir, "1.0.0")
 	assert.NoError(t, os.MkdirAll(dir, 0o755))
 	assert.NoError(t, os.WriteFile(filepath.Join(dir, "a.rpm"), []byte("x"), 0o644))
 }
 
 func TestRunBuild(t *testing.T) {
 	log := logr.Discard()
-	tempDir := t.TempDir()
 	bootID := useBootID(t, "boot-1")
-
-	startFlag := filepath.Join(tempDir, "dtk_start_compile")
-	doneFlag := filepath.Join(tempDir, "dtk_done_compile")
-
-	cfg := config.Config{
-		DtkOcpStartCompileFlag:  startFlag,
-		DtkOcpDoneCompileFlag:   doneFlag,
-		DtkOcpCompiledDriverVer: "1.0.0",
-		DtkOcpNicSharedDir:      tempDir,
-	}
 
 	t.Run("should fail if flags are not set", func(t *testing.T) {
 		err := RunBuild(context.Background(), log, config.Config{}, nil)
@@ -73,147 +136,215 @@ func TestRunBuild(t *testing.T) {
 		assert.Contains(t, err.Error(), "required DTK environment variables not set")
 	})
 
-	t.Run("should fail if perl installation fails", func(t *testing.T) {
+	t.Run("should reject a dtk.env without the kernel version", func(t *testing.T) {
+		cfg := testConfig(t, t.TempDir())
+		cfg.DtkOcpKernelVer = ""
+
+		err := RunBuild(context.Background(), log, cfg, nil)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "required DTK environment variables not set")
+	})
+
+	t.Run("should fail if the staged build dependencies are missing", func(t *testing.T) {
+		sharedDir := t.TempDir()
+		cfg := testConfig(t, sharedDir)
+
 		cmdMock := cmdMockPkg.NewInterface(t)
-		cmdMock.EXPECT().RunCommand(mock.Anything, "dnf", "install", "-y", "perl").Return("", "", errors.New("dnf failed"))
+		cmdMock.EXPECT().RunCommand(mock.Anything, "rpm", "-q", "--whatprovides", "createrepo").
+			Return("", "", errors.New("not installed"))
+
+		assert.NoError(t, os.WriteFile(cfg.DtkOcpStartCompileFlag, []byte(bootID), 0o644))
 
 		err := RunBuild(context.Background(), log, cfg, cmdMock)
 		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "failed to install perl")
+		assert.Contains(t, err.Error(), "no build dependency RPMs staged for createrepo")
 	})
 
-	t.Run("should fail if build dependencies installation fails", func(t *testing.T) {
+	t.Run("should build with doca-kernel-support and publish packages to the shared volume",
+		func(t *testing.T) {
+			sharedDir := t.TempDir()
+			cfg := testConfig(t, sharedDir)
+			stageStubTooling(t, sharedDir)
+
+			cmdMock := cmdMockPkg.NewInterface(t)
+			expectToolingInstall(cmdMock, sharedDir, errors.New("not installed"), errors.New("not installed"))
+
+			// Create start flag after a short delay
+			go func() {
+				time.Sleep(100 * time.Millisecond)
+				assert.NoError(t, os.WriteFile(cfg.DtkOcpStartCompileFlag, []byte(bootID), 0o644))
+			}()
+
+			topDir := "/tmp/DOCA.abc123"
+			cmdMock.EXPECT().RunCommand(mock.Anything, doca.KernelSupportBin,
+				"--verbose", "--dirty",
+				"-s", "/usr/src/kernels/"+testKernelVer,
+				"--tarfile", filepath.Join(sharedDir, constants.DtkSourceArchiveName)).
+				Return("Building under "+topDir+"\n", "", nil)
+
+			cmdMock.EXPECT().RunCommand(mock.Anything, "sh", "-c",
+				doca.HarvestScript(doca.PackagesDir(topDir, testKernelVer), "rpm",
+					PackagesDir(sharedDir, "1.0.0"))).
+				Run(func(_ context.Context, _ string, _ ...string) { fakeRPM(t, sharedDir) }).
+				Return("", "", nil)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			errCh := make(chan error)
+			go func() {
+				errCh <- RunBuild(ctx, log, cfg, cmdMock)
+			}()
+
+			assert.Eventually(t, func() bool {
+				_, err := os.Stat(cfg.DtkOcpDoneCompileFlag)
+				return err == nil
+			}, 5*time.Second, 100*time.Millisecond)
+
+			assert.Eventually(t, func() bool {
+				_, err := os.Stat(cfg.DtkOcpStartCompileFlag)
+				return os.IsNotExist(err)
+			}, 5*time.Second, 100*time.Millisecond)
+
+			cancel()
+			err := <-errCh
+			assert.ErrorIs(t, err, context.Canceled)
+		})
+
+	t.Run("should skip installing staged RPMs when createrepo is already present",
+		func(t *testing.T) {
+			sharedDir := t.TempDir()
+			cfg := testConfig(t, sharedDir)
+			stageStubTooling(t, sharedDir)
+
+			cmdMock := cmdMockPkg.NewInterface(t)
+			expectToolingInstall(cmdMock, sharedDir, nil, nil)
+
+			assert.NoError(t, os.WriteFile(cfg.DtkOcpStartCompileFlag, []byte(bootID), 0o644))
+
+			topDir := "/tmp/DOCA.abc123"
+			cmdMock.EXPECT().RunCommand(mock.Anything, doca.KernelSupportBin,
+				"--verbose", "--dirty",
+				"-s", "/usr/src/kernels/"+testKernelVer,
+				"--tarfile", filepath.Join(sharedDir, constants.DtkSourceArchiveName)).
+				Return("Building under "+topDir+"\n", "", nil)
+
+			cmdMock.EXPECT().RunCommand(mock.Anything, "sh", "-c", mock.Anything).
+				Run(func(_ context.Context, _ string, _ ...string) { fakeRPM(t, sharedDir) }).
+				Return("", "", nil)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			errCh := make(chan error)
+			go func() {
+				errCh <- RunBuild(ctx, log, cfg, cmdMock)
+			}()
+
+			assert.Eventually(t, func() bool {
+				_, err := os.Stat(cfg.DtkOcpDoneCompileFlag)
+				return err == nil
+			}, 5*time.Second, 100*time.Millisecond)
+
+			cancel()
+			err := <-errCh
+			assert.ErrorIs(t, err, context.Canceled)
+		})
+
+	t.Run("should install only the staged RPMs the toolchain image lacks", func(t *testing.T) {
+		sharedDir := t.TempDir()
+		cfg := testConfig(t, sharedDir)
+		stageStubTooling(t, sharedDir)
+
 		cmdMock := cmdMockPkg.NewInterface(t)
-		cmdMock.EXPECT().RunCommand(mock.Anything, "dnf", "install", "-y", "perl").Return("", "", nil)
-		cmdMock.EXPECT().RunCommand(mock.Anything, "dnf", "install", "-y", "ethtool", "autoconf", "pciutils", "automake", "libtool", "python3-devel").Return("", "", errors.New("dnf failed"))
+		// createrepo is present, kernel-abi-stablelists is not: only the latter is installed.
+		expectToolingInstall(cmdMock, sharedDir, nil, errors.New("not installed"))
+
+		assert.NoError(t, os.WriteFile(cfg.DtkOcpStartCompileFlag, []byte(bootID), 0o644))
+
+		cmdMock.EXPECT().RunCommand(mock.Anything, doca.KernelSupportBin,
+			mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+			Return("built everything, said nothing useful", "", nil)
 
 		err := RunBuild(context.Background(), log, cfg, cmdMock)
 		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "failed to install build dependencies")
+		assert.Contains(t, err.Error(), "could not determine doca-kernel-support work directory")
 	})
 
-	t.Run("should wait for start flag and run build without dkms", func(t *testing.T) {
-		cfgNoDKMS := cfg
-		cfgNoDKMS.UseDKMS = false
-		cfgNoDKMS.AppendDriverBuildFlags = "--kernel 5.14.0-687.13.1.el9_8.x86_64 --distro rhel9.8"
+	t.Run("should fail when the tool does not report its work directory", func(t *testing.T) {
+		sharedDir := t.TempDir()
+		cfg := testConfig(t, sharedDir)
+		stageStubTooling(t, sharedDir)
 
 		cmdMock := cmdMockPkg.NewInterface(t)
-		cmdMock.EXPECT().RunCommand(mock.Anything, "dnf", "install", "-y", "perl").Return("", "", nil)
-		cmdMock.EXPECT().RunCommand(mock.Anything, "dnf", "install", "-y", "ethtool", "autoconf", "pciutils", "automake", "libtool", "python3-devel").Return("", "", nil)
+		expectToolingInstall(cmdMock, sharedDir, nil, nil)
 
-		// Create start flag after a short delay
-		go func() {
-			time.Sleep(100 * time.Millisecond)
-			assert.NoError(t, os.WriteFile(startFlag, []byte(bootID), 0o644))
-		}()
+		assert.NoError(t, os.WriteFile(cfg.DtkOcpStartCompileFlag, []byte(bootID), 0o644))
 
-		expectedInstallScript := filepath.Join(tempDir, "MLNX_OFED_SRC-1.0.0", "install.pl")
-		// --without-dkms must be present when UseDKMS is false
-		cmdMock.EXPECT().RunCommand(mock.Anything, expectedInstallScript,
-			"--build-only", "--kernel-only", "--without-knem", "--without-iser", "--without-isert",
-			"--without-srp", "--with-mlnx-tools", "--copy-ifnames-udev",
-			"--disable-kmp", "--without-dkms", "--kernel", "5.14.0-687.13.1.el9_8.x86_64",
-			"--distro", "rhel9.8").
-			Run(func(_ context.Context, _ string, _ ...string) { fakeRPM(t, filepath.Dir(expectedInstallScript)) }).
-			Return("", "", nil)
+		cmdMock.EXPECT().RunCommand(mock.Anything, doca.KernelSupportBin,
+			mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+			Return("built everything, said nothing useful", "", nil)
 
-		ctx, cancel := context.WithCancel(context.Background())
-		errCh := make(chan error)
-		go func() {
-			errCh <- RunBuild(ctx, log, cfgNoDKMS, cmdMock)
-		}()
-
-		assert.Eventually(t, func() bool {
-			_, err := os.Stat(doneFlag)
-			return err == nil
-		}, 5*time.Second, 100*time.Millisecond)
-
-		assert.Eventually(t, func() bool {
-			_, err := os.Stat(startFlag)
-			return os.IsNotExist(err)
-		}, 5*time.Second, 100*time.Millisecond)
-
-		cancel()
-		err := <-errCh
-		assert.ErrorIs(t, err, context.Canceled)
-	})
-
-	t.Run("should not pass --without-dkms or --disable-kmp when UseDKMS is true", func(t *testing.T) {
-		cfgDKMS := cfg
-		cfgDKMS.UseDKMS = true
-
-		// Use a fresh set of flag files to avoid state from the previous sub-test.
-		startFlagDKMS := filepath.Join(tempDir, "dtk_start_compile_dkms")
-		doneFlagDKMS := filepath.Join(tempDir, "dtk_done_compile_dkms")
-		cfgDKMS.DtkOcpStartCompileFlag = startFlagDKMS
-		cfgDKMS.DtkOcpDoneCompileFlag = doneFlagDKMS
-
-		cmdMock := cmdMockPkg.NewInterface(t)
-		cmdMock.EXPECT().RunCommand(mock.Anything, "dnf", "install", "-y", "perl").Return("", "", nil)
-		cmdMock.EXPECT().RunCommand(mock.Anything, "dnf", "install", "-y", "ethtool", "autoconf", "pciutils", "automake", "libtool", "python3-devel").Return("", "", nil)
-
-		go func() {
-			time.Sleep(100 * time.Millisecond)
-			assert.NoError(t, os.WriteFile(startFlagDKMS, []byte(bootID), 0o644))
-		}()
-
-		expectedInstallScript := filepath.Join(tempDir, "MLNX_OFED_SRC-1.0.0", "install.pl")
-		// When UseDKMS=true, neither --without-dkms nor --disable-kmp should be passed.
-		// This causes install.pl to produce both a DKMS source package (for dkms add
-		// registration in the main container) and pre-compiled kmod binary packages
-		// (which place .ko files without needing kernel headers in the main container).
-		cmdMock.EXPECT().RunCommand(mock.Anything, expectedInstallScript,
-			"--build-only", "--kernel-only", "--without-knem", "--without-iser", "--without-isert",
-			"--without-srp", "--with-mlnx-tools", "--copy-ifnames-udev").
-			Run(func(_ context.Context, _ string, _ ...string) { fakeRPM(t, filepath.Dir(expectedInstallScript)) }).
-			Return("", "", nil)
-
-		ctx, cancel := context.WithCancel(context.Background())
-		errCh := make(chan error)
-		go func() {
-			errCh <- RunBuild(ctx, log, cfgDKMS, cmdMock)
-		}()
-
-		assert.Eventually(t, func() bool {
-			_, err := os.Stat(doneFlagDKMS)
-			return err == nil
-		}, 5*time.Second, 100*time.Millisecond)
-
-		assert.Eventually(t, func() bool {
-			_, err := os.Stat(startFlagDKMS)
-			return os.IsNotExist(err)
-		}, 5*time.Second, 100*time.Millisecond)
-
-		cancel()
-		err := <-errCh
-		assert.ErrorIs(t, err, context.Canceled)
+		err := RunBuild(context.Background(), log, cfg, cmdMock)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "could not determine doca-kernel-support work directory")
 	})
 
 	t.Run("should not write done flag when the build produced no RPMs", func(t *testing.T) {
-		cfgEmpty := cfg
-		dir := t.TempDir()
-		cfgEmpty.DtkOcpNicSharedDir = dir
-		cfgEmpty.DtkOcpStartCompileFlag = filepath.Join(dir, "dtk_start_compile")
-		cfgEmpty.DtkOcpDoneCompileFlag = filepath.Join(dir, "dtk_done_compile")
-		assert.NoError(t, os.WriteFile(cfgEmpty.DtkOcpStartCompileFlag, []byte(bootID), 0o644))
+		sharedDir := t.TempDir()
+		cfg := testConfig(t, sharedDir)
+		stageStubTooling(t, sharedDir)
 
 		cmdMock := cmdMockPkg.NewInterface(t)
-		cmdMock.EXPECT().RunCommand(mock.Anything, "dnf", "install", "-y", "perl").Return("", "", nil)
-		cmdMock.EXPECT().RunCommand(mock.Anything, "dnf", "install", "-y", "ethtool", "autoconf", "pciutils", "automake", "libtool", "python3-devel").Return("", "", nil)
-		cmdMock.EXPECT().RunCommand(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything,
-			mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return("", "", nil)
+		expectToolingInstall(cmdMock, sharedDir, nil, nil)
+		assert.NoError(t, os.WriteFile(cfg.DtkOcpStartCompileFlag, []byte(bootID), 0o644))
 
-		err := RunBuild(context.Background(), log, cfgEmpty, cmdMock)
+		// The tool's work directory must not outlive the build, even a failed one: the
+		// sidecar keeps running afterwards.
+		workDir := filepath.Join(t.TempDir(), "DOCA.abc123")
+		assert.NoError(t, os.MkdirAll(filepath.Join(workDir, "packages"), 0o755))
+		cmdMock.EXPECT().RunCommand(mock.Anything, doca.KernelSupportBin,
+			mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+			Return("Building under "+workDir+"\n", "", nil)
+		// The harvest step "succeeds" but leaves nothing behind.
+		cmdMock.EXPECT().RunCommand(mock.Anything, "sh", "-c", mock.Anything).Return("", "", nil)
+
+		err := RunBuild(context.Background(), log, cfg, cmdMock)
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "produced no RPMs")
-		_, statErr := os.Stat(cfgEmpty.DtkOcpDoneCompileFlag)
+		_, statErr := os.Stat(workDir)
+		assert.True(t, os.IsNotExist(statErr), "work directory should be removed")
+		_, statErr = os.Stat(cfg.DtkOcpDoneCompileFlag)
 		assert.True(t, os.IsNotExist(statErr))
-		_, statErr = os.Stat(cfgEmpty.DtkOcpStartCompileFlag)
+		_, statErr = os.Stat(cfg.DtkOcpStartCompileFlag)
 		assert.True(t, os.IsNotExist(statErr))
-		failFlag := filepath.Join(dir, constants.DtkFailedCompileFlag)
-		failBody, readErr := os.ReadFile(failFlag)
+		failBody, readErr := os.ReadFile(filepath.Join(sharedDir, constants.DtkFailedCompileFlag))
 		assert.NoError(t, readErr)
 		assert.Contains(t, string(failBody), "produced no RPMs")
+	})
+
+	t.Run("should publish the failure flag when the harvest finds no packages", func(t *testing.T) {
+		sharedDir := t.TempDir()
+		cfg := testConfig(t, sharedDir)
+		stageStubTooling(t, sharedDir)
+
+		cmdMock := cmdMockPkg.NewInterface(t)
+		expectToolingInstall(cmdMock, sharedDir, nil, nil)
+		assert.NoError(t, os.WriteFile(cfg.DtkOcpStartCompileFlag, []byte(bootID), 0o644))
+
+		cmdMock.EXPECT().RunCommand(mock.Anything, doca.KernelSupportBin,
+			mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+			Return("Building under /tmp/DOCA.abc123\n", "", nil)
+		// What HarvestScript does when the tool produced nothing.
+		cmdMock.EXPECT().RunCommand(mock.Anything, "sh", "-c", mock.Anything).
+			Return("", "", errors.New("exit status 1"))
+
+		err := RunBuild(context.Background(), log, cfg, cmdMock)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to collect packages")
+		_, statErr := os.Stat(cfg.DtkOcpDoneCompileFlag)
+		assert.True(t, os.IsNotExist(statErr))
+		_, statErr = os.Stat(cfg.DtkOcpStartCompileFlag)
+		assert.True(t, os.IsNotExist(statErr), "start flag should be removed so the driver can retry")
+		failBody, readErr := os.ReadFile(filepath.Join(sharedDir, constants.DtkFailedCompileFlag))
+		assert.NoError(t, readErr)
+		assert.Contains(t, string(failBody), "failed to collect packages")
 	})
 }
 
@@ -279,10 +410,11 @@ func TestPublishFlag(t *testing.T) {
 }
 
 func TestHasBuiltRPMs(t *testing.T) {
-	src := t.TempDir()
-	assert.False(t, HasBuiltRPMs(src))
-	assert.NoError(t, os.MkdirAll(filepath.Join(src, "RPMS"), 0o755))
-	assert.False(t, HasBuiltRPMs(src), "empty RPMS")
-	fakeRPM(t, src)
-	assert.True(t, HasBuiltRPMs(src))
+	dir := t.TempDir()
+	assert.False(t, HasBuiltRPMs(dir), "empty directory")
+	assert.False(t, HasBuiltRPMs(filepath.Join(dir, "missing")), "missing directory")
+	assert.NoError(t, os.WriteFile(filepath.Join(dir, "notes.txt"), nil, 0o644))
+	assert.False(t, HasBuiltRPMs(dir), "no RPMs")
+	assert.NoError(t, os.WriteFile(filepath.Join(dir, "a.rpm"), nil, 0o644))
+	assert.True(t, HasBuiltRPMs(dir))
 }

@@ -1,16 +1,15 @@
 # Common (multistage) args
-ARG D_OS="sles15sp2"
+ARG D_OS="sles15.7"
 ARG D_ARCH="x86_64"
 ARG D_CONTAINER_VER="0"
-ARG D_DOCA_VERSION="2.9.1"
-ARG D_OFED_VERSION="24.10-1.1.4.0"
-ARG D_KERNEL_VER="5.3.18-22-default"
+ARG D_DOCA_VERSION="3.6.1"
+ARG D_OFED_VERSION="26.10-016000"
+ARG D_KERNEL_VER="6.4.0-150700.53.90-default"
 ARG D_OFED_SRC_DOWNLOAD_PATH="/run/mellanox/src"
 ARG OFED_SRC_LOCAL_DIR=${D_OFED_SRC_DOWNLOAD_PATH}/MLNX_OFED_SRC-${D_OFED_VERSION}
-ARG D_ENABLE_DKMS=false
 
 # Common for build and final clean image of precompiled driver container
-ARG D_BASE_IMAGE="registry.suse.com/suse/sle15:15.5"
+ARG D_BASE_IMAGE="registry.suse.com/suse/sle15:15.7"
 
 ##################################################################
 # Stage: build go binary for entrypoint
@@ -69,6 +68,7 @@ FROM base AS driver-src
 
 # Inherited global args
 ARG D_OS
+ARG D_ARCH
 ARG D_DOCA_VERSION
 ARG D_OFED_VERSION
 ARG D_OFED_SRC_DOWNLOAD_PATH
@@ -77,19 +77,16 @@ ARG D_OFED_SRC_DOWNLOAD_PATH
 ARG D_OFED_BASE_URL="https://linux.mellanox.com/public/repo/doca/${D_DOCA_VERSION}/SOURCES/mlnx_ofed"
 ARG D_OFED_SRC_TYPE=""
 
-# Up to DOCA 3.5 the sources ship as MLNX_OFED_SRC-<ofed-version>.tgz, which bundles
-# install.pl. From DOCA 3.6 they are published at
+# The sources are published at
 # https://linux.mellanox.com/public/repo/doca/<doca>/SOURCES/mlnx_ofed/
 # as MLNX_OFED_SRC-<doca>-<build>.tgz
-# (for example MLNX_OFED_SRC-3.6.1-014000.tgz). The archive holds a single top-level
+# (for example MLNX_OFED_SRC-3.6.1-016000.tgz). The archive holds a single top-level
 # directory with SRPMS/ and contains no installer. Earlier builds published the same
 # content as DOCA_BASE_SRC-<doca>-<build>.tar.gz, which is tried if the public name is absent.
-# <build> is the numeric suffix of D_OFED_VERSION (26.10-014000 -> 014000), or the
-# suffix already present on D_DOCA_VERSION (3.6.1-014000). The fetch below builds that
+# <build> is the numeric suffix of D_OFED_VERSION (26.10-016000 -> 016000), or the
+# suffix already present on D_DOCA_VERSION (3.6.1-016000). The fetch below builds that
 # name unless D_OFED_URL_PATH is a local archive or a full URL.
-# Both layouts are detected and handled below.
-ARG D_OFED_SRC_ARCHIVE="MLNX_OFED_SRC-${D_OFED_SRC_TYPE}${D_OFED_VERSION}.tgz"
-ARG D_OFED_URL_DEFAULT="${D_OFED_BASE_URL}/${D_OFED_SRC_ARCHIVE}"
+# DOCA 3.5 and earlier are not supported here; build them from their release branch.
 # Local context file or full URL. Jenkins and Kaniko pass the archive copied into
 # the build context (ofed_src.tgz, MLNX_OFED_SRC-....tgz). Left unset, ADD
 # copies README.md and the fetch below replaces it with the public archive.
@@ -99,37 +96,29 @@ ENV NVIDIA_NIC_DRIVER_PATH="${D_OFED_SRC_DOWNLOAD_PATH}/MLNX_OFED_SRC-${D_OFED_V
 
 WORKDIR /root
 
-# DKMS is always installed in the dynamic (sources) flow - install.pl runs at container
-# runtime and may build DKMS-enabled packages. DKMS is not in default SLES repos, so it's
-# fetched from openSUSE Backports.
 RUN set -x && \
     for source in ${D_ZYPPER_REMOVE}; do rm -f /etc/zypp/repos.d/${source}.repo; done && \
 # Perform distro update and install prerequirements
     zypper --gpg-auto-import-keys ref -s && \
     zypper --non-interactive update && \
-# SLES 16 dropped sysvinit-tools (pidof is provided by procps), ships quilt only in
-# Backports and has no kernel-syms (a hard dependency of the Backports dkms package), so
-# there dkms is installed from Backports with --nodeps after installing what it really needs.
+# libtool, libelf-devel, binutils, createrepo_c and linux-glibc-devel are what
+# doca-kernel-support's rpm_install_build_deps checks for on SLES; it installs whatever is
+# missing itself, which is the network access at pod start this list exists to avoid.
+# SLES 16 dropped sysvinit-tools (pidof is provided by procps) and ships quilt only in
+# openSUSE Backports.
     zypper --non-interactive install --no-recommends \
-    make autoconf chrpath automake hostname gcc dracut rpm-build curl && \
+    make autoconf chrpath automake hostname gcc dracut rpm-build curl \
+    libtool libelf-devel binutils createrepo_c linux-glibc-devel && \
     case "${D_OS}" in \
         sles15*) \
-            zypper --non-interactive install --no-recommends quilt sysvinit-tools && \
-            BACKPORTS_REPO="SLE-15-SP$(echo ${D_OS} | sed 's/.*[sp.]//')" ;; \
+            zypper --non-interactive install --no-recommends quilt sysvinit-tools ;; \
         *) \
             zypper --non-interactive install --no-recommends cpio findutils zstd && \
-            BACKPORTS_REPO="SLE-$(echo ${D_OS} | sed 's/^sles//')" ;; \
-    esac && \
-    zypper --gpg-auto-import-keys addrepo \
-        https://download.opensuse.org/repositories/openSUSE:Backports:${BACKPORTS_REPO}/standard/openSUSE:Backports:${BACKPORTS_REPO}.repo && \
-    zypper --gpg-auto-import-keys ref && \
-    case "${D_OS}" in \
-        sles15*) \
-            zypper --gpg-auto-import-keys --non-interactive install --no-recommends dkms ;; \
-        *) \
-            zypper --gpg-auto-import-keys --non-interactive install --no-recommends quilt && \
-            zypper --gpg-auto-import-keys --non-interactive download dkms && \
-            rpm -ivh --nodeps /var/cache/zypp/packages/*/*/dkms-*.rpm ;; \
+            BACKPORTS_REPO="SLE-$(echo ${D_OS} | sed 's/^sles//')" && \
+            zypper --gpg-auto-import-keys addrepo \
+                https://download.opensuse.org/repositories/openSUSE:Backports:${BACKPORTS_REPO}/standard/openSUSE:Backports:${BACKPORTS_REPO}.repo && \
+            zypper --gpg-auto-import-keys ref && \
+            zypper --gpg-auto-import-keys --non-interactive install --no-recommends quilt ;; \
     esac && \
     if [ -f /etc/modprobe.d/10-unsupported-modules.conf ]; then \
         sed -i 's/allow_unsupported_modules 0/allow_unsupported_modules 1/' /etc/modprobe.d/10-unsupported-modules.conf; \
@@ -148,28 +137,27 @@ WORKDIR ${D_OFED_SRC_DOWNLOAD_PATH}
 ADD ${D_OFED_URL_PATH} doca_base_src
 RUN set -eux && \
     if [ "${D_OFED_URL_PATH}" = "README.md" ]; then \
-        src="${D_OFED_URL_DEFAULT}" && \
-        legacy="${D_OFED_BASE_URL}/MLNX_OFED_SRC-${D_OFED_SRC_TYPE}${D_OFED_VERSION}.tgz" && \
-        fallback="" && \
         doca_major=$(printf '%s' "${D_DOCA_VERSION}" | cut -d. -f1) && \
         doca_minor=$(printf '%s' "${D_DOCA_VERSION}" | cut -d. -f2 | cut -d- -f1) && \
         doca_base=$(printf '%s' "${D_DOCA_VERSION}" | cut -d- -f1) && \
-        if [ "$src" = "$legacy" ] && { [ "$doca_major" -gt 3 ] || { [ "$doca_major" -eq 3 ] && [ "$doca_minor" -ge 6 ]; }; }; then \
-            case "${D_DOCA_VERSION}" in \
-              *-*) doca_full="${D_DOCA_VERSION}" ;; \
-              *) \
-                ofed_build=$(printf '%s' "${D_OFED_VERSION}" | cut -d- -f2-) && \
-                case "$ofed_build" in \
-                  ''|*[!0-9]*) \
-                    echo "error: DOCA ${D_DOCA_VERSION} archives are named MLNX_OFED_SRC-${D_OFED_SRC_TYPE}${doca_base}-<build>.tgz; set D_OFED_VERSION to <ofed>-<build> (for example 26.10-014000) or pass D_OFED_URL_PATH" >&2 && \
-                    exit 1 ;; \
-                  *) doca_full="${doca_base}-${ofed_build}" ;; \
-                esac ;; \
-            esac && \
-            base=$(printf '%s' "${D_OFED_BASE_URL}" | sed "s#/doca/${D_DOCA_VERSION}/#/doca/${doca_base}/#") && \
-            src="${base}/MLNX_OFED_SRC-${D_OFED_SRC_TYPE}${doca_full}.tgz" && \
-            fallback="${base}/DOCA_BASE_SRC-${D_OFED_SRC_TYPE}${doca_full}.tar.gz" ; \
+        if ! { [ "$doca_major" -gt 3 ] || { [ "$doca_major" -eq 3 ] && [ "$doca_minor" -ge 6 ]; }; }; then \
+            echo "error: DOCA ${D_DOCA_VERSION} is not supported by this branch: it builds DOCA 3.6 and later. Build older releases from their release branch." >&2 && \
+            exit 1; \
         fi && \
+        case "${D_DOCA_VERSION}" in \
+          *-*) doca_full="${D_DOCA_VERSION}" ;; \
+          *) \
+            ofed_build=$(printf '%s' "${D_OFED_VERSION}" | cut -d- -f2-) && \
+            case "$ofed_build" in \
+              ''|*[!0-9]*) \
+                echo "error: DOCA ${D_DOCA_VERSION} archives are named MLNX_OFED_SRC-${D_OFED_SRC_TYPE}${doca_base}-<build>.tgz; set D_OFED_VERSION to <ofed>-<build> (for example 26.10-016000) or pass D_OFED_URL_PATH" >&2 && \
+                exit 1 ;; \
+              *) doca_full="${doca_base}-${ofed_build}" ;; \
+            esac ;; \
+        esac && \
+        base=$(printf '%s' "${D_OFED_BASE_URL}" | sed "s#/doca/${D_DOCA_VERSION}/#/doca/${doca_base}/#") && \
+        src="${base}/MLNX_OFED_SRC-${D_OFED_SRC_TYPE}${doca_full}.tgz" && \
+        fallback="${base}/DOCA_BASE_SRC-${D_OFED_SRC_TYPE}${doca_full}.tar.gz" && \
         echo "Using OFED source: ${src}" && \
         if ! curl -fsSL -o doca_base_src "$src"; then \
             if [ -n "${fallback}" ] && echo "Not found, trying ${fallback}" && curl -fsSL -o doca_base_src "$fallback"; then \
@@ -184,13 +172,10 @@ RUN set -eux && \
         printf '%s\n' "${D_OFED_URL_PATH}" > ofed_src_resolved ; \
     fi
 
-# Up to DOCA 3.5 the archive extracts to MLNX_OFED_SRC-<ofed-version>/ complete with
-# install.pl, landing directly at NVIDIA_NIC_DRIVER_PATH with no further work needed.
-# DOCA 3.6 deprecated install.pl and ships a single top-level directory (MLNX_OFED_SRC-<doca>-<build>,
-# or the earlier flat DOCA_BASE_SRC-*) of SRPMs instead. That directory is found by its
-# content, reshaped into the tree the build expects, and the vendored scripts are staged
-# into it. See vendor/mlnx_ofed/README.md.
-COPY vendor/mlnx_ofed /opt/mlnx_ofed
+# The archive extracts to a single top-level directory of SRPMs (MLNX_OFED_SRC-<doca>-<build>,
+# or the earlier DOCA_BASE_SRC-*). That directory is found by its content, reshaped into the
+# tree the build expects. See scripts/src/README.md.
+COPY scripts/src /opt/src-tools
 RUN set -eux && \
     resolved=$(cat ofed_src_resolved 2>/dev/null || printf '%s' "${D_OFED_URL_PATH}") && \
     rm -f ofed_src_resolved && \
@@ -199,15 +184,69 @@ RUN set -eux && \
     else \
         tar -xzf doca_base_src && rm -f doca_base_src; \
     fi && \
-    src_dir=$(/opt/mlnx_ofed/find_src_dir.sh . rpm) && \
+    src_dir=$(/opt/src-tools/find_src_dir.sh . rpm) && \
     if [ -n "${src_dir}" ]; then \
-        /opt/mlnx_ofed/stage_src_tree.sh "${src_dir}" "${NVIDIA_NIC_DRIVER_PATH}" rpm; \
-    elif [ -f "${NVIDIA_NIC_DRIVER_PATH}/install.pl" ]; then \
-        echo "Using legacy source tree with bundled install.pl: ${NVIDIA_NIC_DRIVER_PATH}"; \
+        /opt/src-tools/stage_src_tree.sh "${src_dir}" "${NVIDIA_NIC_DRIVER_PATH}" rpm; \
     else \
-        echo "error: ${resolved} yielded neither a driver source directory (with SRPMS/) nor ${NVIDIA_NIC_DRIVER_PATH}/install.pl" >&2; \
+        echo "error: ${resolved} did not contain a driver source directory (with SRPMS/)" >&2; \
         exit 1; \
     fi
+
+# Install doca-kernel-support, the supported replacement for install.pl.
+#
+# doca-extra Requires doca-ofed-source, which supplies its own copy of the source archive
+# (DOCA_KERNEL_SRC-<version>.tgz). We build from our own pinned archive via -t, so that copy
+# is deleted: it is a duplicate, and it is also the tool's *default* source, so removing it
+# turns a dropped -t into a loud failure rather than a silent build of the wrong version.
+#
+# The DOCA RPM repos are published per major version (sles15, sles16), not per service
+# pack, so the URL is built from the major rather than from D_OS directly.
+#
+# Note there is no MLNX_KO_NO_STRIP patch here, unlike Ubuntu: that assignment lives in the
+# tool's deb_build only, and the RPM path already strips into a separate -debuginfo package.
+# Where doca-extra comes from. Left empty, it is the repository of this DOCA version and OS
+# under D_DOCA_REPO_BASE. doca-extra only supplies the build script, so the sources, which are
+# what determine the driver version, still come from the archive. Set D_DOCA_REPO_URL to use a
+# specific repository.
+# Root of the DOCA repository tree (<base>/<version>/<os>/<arch>). Point it at an internal
+# mirror, e.g. https://doca-repo-prod.nvidia.com/public/repo/doca, to build unreleased versions.
+ARG D_DOCA_REPO_BASE="https://linux.mellanox.com/public/repo/doca"
+ARG D_DOCA_REPO_URL=""
+# A DOCA version may lack the repository for one OS (not every OS is built for every release),
+# but doca-extra and doca-ofed-source are noarch and the same on all of them, so the repository
+# of D_DOCA_REPO_DONOR_OS stands in for it. D_DOCA_REPO_FALLBACK (opt-in, e.g. "latest") is a
+# last resort that installs an older release's pair, which may not match these sources.
+ARG D_DOCA_REPO_DONOR_OS="rhel9"
+ARG D_DOCA_REPO_FALLBACK=""
+RUN set -eux; \
+    MAJOR_VER=$(echo "${D_OS}" | sed 's/^sles\([0-9]*\).*/\1/'); \
+    repo_arch=$(case "${D_ARCH}" in aarch64|arm64) echo arm64-sbsa ;; *) echo "${D_ARCH}" ;; esac); \
+    repo_base="${D_DOCA_REPO_BASE%/}"; \
+    DOCA_REPO_URL="${D_DOCA_REPO_URL}"; \
+    if [ -z "${DOCA_REPO_URL}" ]; then \
+        doca_ver="${D_DOCA_VERSION%%-*}"; \
+        DOCA_REPO_URL="${repo_base}/${doca_ver}/sles${MAJOR_VER}/${repo_arch}"; \
+        if ! curl -fsSL -o /dev/null "${DOCA_REPO_URL}/RPM-GPG-KEY-doca"; then \
+            donor_url="${repo_base}/${doca_ver}/${D_DOCA_REPO_DONOR_OS}/${repo_arch}"; \
+            if curl -fsSL -o /dev/null "${donor_url}/RPM-GPG-KEY-doca"; then \
+                echo "warning: DOCA ${D_DOCA_VERSION} has no sles${MAJOR_VER} repository; installing doca-extra and doca-ofed-source (noarch, identical on every OS) from its ${D_DOCA_REPO_DONOR_OS} repository instead" >&2; \
+                DOCA_REPO_URL="${donor_url}"; \
+            elif [ -n "${D_DOCA_REPO_FALLBACK}" ]; then \
+                echo "warning: no ${D_DOCA_VERSION} repository found; installing doca-extra from the ${D_DOCA_REPO_FALLBACK} repository instead" >&2; \
+                DOCA_REPO_URL="${repo_base}/${D_DOCA_REPO_FALLBACK}/sles${MAJOR_VER}/${repo_arch}"; \
+            else \
+                echo "error: no DOCA ${D_DOCA_VERSION} repository under ${repo_base} (tried sles${MAJOR_VER} and ${D_DOCA_REPO_DONOR_OS}); set D_DOCA_REPO_BASE or D_DOCA_REPO_URL" >&2; \
+                exit 1; \
+            fi; \
+        fi; \
+    fi; \
+    rpm --import "${DOCA_REPO_URL}/RPM-GPG-KEY-doca"; \
+    zypper --non-interactive addrepo --refresh "${DOCA_REPO_URL}" doca; \
+    zypper --gpg-auto-import-keys --non-interactive refresh doca; \
+    zypper --non-interactive install --no-recommends doca-extra; \
+    rm -f /opt/mellanox/doca/tools/resources/DOCA_KERNEL_SRC-*.tgz; \
+    zypper clean --all; \
+    test -x /opt/mellanox/doca/tools/doca-kernel-support
 
 WORKDIR /root
 
@@ -225,11 +264,11 @@ FROM driver-src AS driver-builder
 ARG D_OS
 ARG D_KERNEL_VER
 ARG OFED_SRC_LOCAL_DIR
-ARG D_ENABLE_DKMS
+ARG D_BUILD_EXTRA_ARGS
 
-# Driver build mandatory packages
+# Driver build mandatory packages. doca-kernel-support installs whatever else it checks for
+# (createrepo_c, libelf-devel, kernel-syms pinned to the target kernel, ...) with zypper.
 RUN set -x && \
-# MOFED installation requirements
     zypper --non-interactive install --no-recommends autoconf gcc make rpm-build dracut
 RUN set -x && \
     zypper search -s kernel-default-devel
@@ -242,22 +281,85 @@ RUN CLEANED_KERNEL_VER=${D_KERNEL_VER%-default} && \
 
 RUN ls -l /lib/modules
 
-# Build driver --distro ${D_OS}
-# When D_ENABLE_DKMS=true, install.pl creates DKMS-enabled RPMs (source in /usr/src/, dkms.conf)
-# When D_ENABLE_DKMS=false, install.pl creates static kernel modules (--without-dkms)
-# Only the exact string "true" enables DKMS; reject other values so they cannot produce
-# non-DKMS packages while the runtime bool parser treats them as enabled.
-RUN set -x && \
-    case "$D_ENABLE_DKMS" in \
-        true|false) ;; \
-        *) echo "error: D_ENABLE_DKMS must be exactly 'true' or 'false', got '$D_ENABLE_DKMS'" >&2; exit 1 ;; \
-    esac && \
-    if [ "$D_ENABLE_DKMS" = "true" ]; then \
-        ${OFED_SRC_LOCAL_DIR}/install.pl -vvv --distro ${D_OS} --kernel-sources /lib/modules/${D_KERNEL_VER}/build --without-depcheck --kernel ${D_KERNEL_VER} --kernel-only --build-only --copy-ifnames-udev --with-mlnx-tools --without-knem-modules --without-srp-modules --without-kernel-mft-modules --without-iser-modules --without-isert-modules --without-xpmem --without-xpmem-modules --without-xpmem-dkms; \
-    else \
-        ${OFED_SRC_LOCAL_DIR}/install.pl -vvv --distro ${D_OS} --kernel-sources /lib/modules/${D_KERNEL_VER}/build --without-depcheck --kernel ${D_KERNEL_VER} --kernel-only --build-only --copy-ifnames-udev --with-mlnx-tools --without-knem-modules --without-srp-modules --without-kernel-mft-modules --without-iser-modules --without-isert-modules --without-xpmem --without-xpmem-modules --without-dkms; \
-    fi
-RUN ls -l ${OFED_SRC_LOCAL_DIR}/RPMS/*/x86_64/
+# Build the static kernel modules with doca-kernel-support, installed in the driver-src stage.
+#
+# The tool has no --without-<pkg>: it builds every component whose sources are in the
+# archive. Components are therefore excluded by leaving their sources out of the archive
+# handed to --tarfile, the same way the entrypoint does it for the sources image
+# (buildDriverWithDocaKernelSupport). The tool also requires the archive's top-level
+# directory to be named DOCA_KERNEL_SRC-<version>, hence the tar --transform.
+#
+# Default exclusions are what the install.pl build excluded. mlnx-nfsrdma and mlnx-nvme stay
+# in: this image is built once and ENABLE_NFSRDMA is decided at run time.
+#
+# D_BUILD_EXTRA_ARGS used to carry install.pl flags. It is still honoured for its
+# --without-<component>[-modules|-dkms] entries; anything else is install.pl syntax the
+# tool does not accept, so it is reported and ignored.
+#
+# The target kernel is named with -k <version>, which the tool resolves to
+# /lib/modules/<version>/build (installed by kernel-default-devel above). The tool reads the
+# distro from /etc/os-release, which already matches D_OS, and builds KMP packages for the
+# default kernel flavor.
+#
+# mlnx-tools is not built by the tool, so it is rebuilt from its source RPM afterwards,
+# unless --without-mlnx-tools excludes it.
+# --dirty keeps packages/<kver>/ instead of replacing it with the doca-kernel-repo wrapper.
+# Everything is collected in /driver-packages, which the precompiled stage copies from.
+#
+# The tool installs kernel-syms pinned to D_KERNEL_VER with zypper. That package is only in
+# the Development Tools module, which container-suseconnect does not enable by default (SLE_BCI
+# carries only the newest kernel-syms, so any older kernel fails without it). A build ARG is
+# exported to the RUN below as an environment variable, which is how container-suseconnect
+# reads it. The entrypoint applies the same default when the sources image builds at run time.
+# Override with --build-arg ADDITIONAL_MODULES=<list>, or pass an empty value to disable it.
+ARG ADDITIONAL_MODULES=sle-module-development-tools
+RUN set -eux; \
+    ofed_dir="${OFED_SRC_LOCAL_DIR}"; \
+    ofed_name=$(basename "${ofed_dir}"); \
+    version="${ofed_name#MLNX_OFED_SRC-}"; \
+    test -f "/lib/modules/${D_KERNEL_VER}/build/Makefile"; \
+    exclude="iser isert srp knem xpmem kernel-mft virtiofs fwctl"; \
+    for flag in ${D_BUILD_EXTRA_ARGS:-}; do \
+        case "${flag}" in \
+            --without-*) \
+                component="${flag#--without-}"; \
+                component="${component%-modules}"; \
+                component="${component%-dkms}"; \
+                exclude="${exclude} ${component}" ;; \
+            *) echo "warning: ignoring D_BUILD_EXTRA_ARGS entry '${flag}': it is install.pl syntax, which doca-kernel-support does not accept" >&2 ;; \
+        esac; \
+    done; \
+    set --; \
+    for component in ${exclude}; do \
+        set -- "$@" "--exclude=*/SRPMS/${component}-[0-9]*.src.rpm"; \
+    done; \
+    tar czf /tmp/DOCA_KERNEL_SRC.tgz "$@" \
+        "--transform=s,^${ofed_name},DOCA_KERNEL_SRC-${version}," \
+        -C "$(dirname "${ofed_dir}")" "${ofed_name}"; \
+    rc=0; \
+    /opt/mellanox/doca/tools/doca-kernel-support --verbose --dirty \
+        -k "${D_KERNEL_VER}" --tarfile /tmp/DOCA_KERNEL_SRC.tgz \
+        > /tmp/doca-kernel-support.log 2>&1 || rc=$?; \
+    cat /tmp/doca-kernel-support.log; \
+    [ "${rc}" -eq 0 ]; \
+    top_dir=$(sed -n 's/.*Building under \([^ ]*\).*/\1/p' /tmp/doca-kernel-support.log | head -1); \
+    test -n "${top_dir}"; \
+    mkdir -p /driver-packages; \
+    find "${top_dir}/packages/${D_KERNEL_VER}" -name '*.rpm' \
+        ! -name '*debuginfo*' ! -name '*debugsource*' -exec cp {} /driver-packages/ \; ; \
+    test -n "$(ls /driver-packages/*.rpm 2>/dev/null)"; \
+    rm -rf "${top_dir}" /tmp/DOCA_KERNEL_SRC.tgz; \
+    case " ${exclude} " in \
+        *" mlnx-tools "*) echo "mlnx-tools excluded by D_BUILD_EXTRA_ARGS, not building it" ;; \
+        *) tools_srpm=$(ls "${ofed_dir}"/SRPMS/mlnx-tools-[0-9]*.src.rpm | head -1); \
+           mkdir /tmp/mlnx-tools-build; \
+           rpmbuild --rebuild --define "_topdir /tmp/mlnx-tools-build" --define "_rpmdir /tmp/mlnx-tools-build" \
+               --define "_build_name_fmt %%{NAME}-%%{VERSION}-%%{RELEASE}.%%{ARCH}.rpm" "${tools_srpm}"; \
+           mv /tmp/mlnx-tools-build/mlnx-tools*.rpm /driver-packages/; \
+           rm -rf /tmp/mlnx-tools-build ;; \
+    esac; \
+    ls -l /driver-packages
+
 ###################################
 # Stage: Install precompiled driver
 
@@ -269,30 +371,14 @@ ARG D_ARCH
 ARG D_KERNEL_VER
 ARG D_OFED_VERSION
 ARG D_CONTAINER_VER
-ARG OFED_SRC_LOCAL_DIR
-ARG D_ENABLE_DKMS
 
 ENV NVIDIA_NIC_DRIVER_VER=${D_OFED_VERSION}
 ENV NVIDIA_NIC_DRIVER_PATH=""
 ENV NVIDIA_NIC_CONTAINER_VER=${D_CONTAINER_VER}
-# Canonical true/false matching install.pl ([ "$D_ENABLE_DKMS" = "true" ]).
-# Reject TRUE/1/yes so Go cannot parse them as enabled against non-DKMS packages.
-RUN case "$D_ENABLE_DKMS" in \
-        true|false) ;; \
-        *) echo "error: D_ENABLE_DKMS must be exactly 'true' or 'false', got '$D_ENABLE_DKMS'" >&2; exit 1 ;; \
-    esac
-ENV NVIDIA_NIC_DRIVER_DKMS_ENABLED=${D_ENABLE_DKMS}
-
-ENV NVIDIA_NIC_DRIVER_PATH=""
-COPY --from=driver-builder ${OFED_SRC_LOCAL_DIR}/RPMS/[sS][lL][eE][sS]-release-*/${D_ARCH}/*.rpm /root/
+COPY --from=driver-builder /driver-packages/*.rpm /root/
 
 WORKDIR /root/
-RUN set -x && \
-    rpm -ivh --nodeps \
-    ./mlnx-nfsrdma-*.rpm \
-    ./mlnx-nvme-*.rpm \
-    ./mlnx-ofa_kernel-*.rpm \
-    ./mlnx-tools-*.rpm
+RUN rpm -ivh --nodeps /root/*.rpm
 
 RUN set -x && \
     zypper --non-interactive install --no-recommends \
@@ -300,12 +386,11 @@ RUN set -x && \
     make autoconf chrpath automake hostname gcc dracut rpm-build \
     # Container functional requirements
     jq kmod procps && \
-# SLES 16 has no sysvinit-tools (pidof comes from procps), quilt is only in Backports and
-# the Backports dkms needs kernel-syms, which does not exist there (see driver-src stage).
+# SLES 16 has no sysvinit-tools (pidof comes from procps) and quilt is only in Backports
+# (see driver-src stage).
     case "${D_OS}" in \
         sles15*) \
-            zypper --non-interactive install --no-recommends quilt sysvinit-tools && \
-            BACKPORTS_REPO="SLE-15-SP$(echo ${D_OS} | sed 's/.*[sp.]//')" ;; \
+            zypper --non-interactive install --no-recommends quilt sysvinit-tools ;; \
         *) \
             zypper --non-interactive install --no-recommends cpio findutils zstd && \
             BACKPORTS_REPO="SLE-$(echo ${D_OS} | sed 's/^sles//')" && \
@@ -313,25 +398,7 @@ RUN set -x && \
                 https://download.opensuse.org/repositories/openSUSE:Backports:${BACKPORTS_REPO}/standard/openSUSE:Backports:${BACKPORTS_REPO}.repo && \
             zypper --gpg-auto-import-keys ref && \
             zypper --gpg-auto-import-keys --non-interactive install --no-recommends quilt ;; \
-    esac && \
-# DKMS and kernel module build tools when DKMS enabled (runtime dkms add/build/install)
-    if [ "$D_ENABLE_DKMS" = "true" ]; then \
-        case "${D_OS}" in \
-            sles15*) \
-                zypper --gpg-auto-import-keys addrepo \
-                    https://download.opensuse.org/repositories/openSUSE:Backports:${BACKPORTS_REPO}/standard/openSUSE:Backports:${BACKPORTS_REPO}.repo && \
-                zypper --gpg-auto-import-keys ref && \
-                zypper --gpg-auto-import-keys --non-interactive install --no-recommends dkms ;; \
-            *) \
-                zypper --gpg-auto-import-keys --non-interactive download dkms && \
-                rpm -ivh --nodeps /var/cache/zypp/packages/*/*/dkms-*.rpm ;; \
-        esac && \
-        if [ -f /etc/modprobe.d/10-unsupported-modules.conf ]; then \
-            sed -i 's/allow_unsupported_modules 0/allow_unsupported_modules 1/' /etc/modprobe.d/10-unsupported-modules.conf; \
-        else \
-            echo 'allow_unsupported_modules 1' > /etc/modprobe.d/10-unsupported-modules.conf; \
-        fi; \
-    fi
+    esac
 
 # Prevent modprobe from giving a WARNING about missing files
 RUN touch /lib/modules/${D_KERNEL_VER}/modules.order /lib/modules/${D_KERNEL_VER}/modules.builtin && \
