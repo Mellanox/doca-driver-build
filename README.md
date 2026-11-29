@@ -8,6 +8,8 @@ This document provides instructions on how to build container with NVIDIA NIC dr
 
 Doca-driver container is designed to build and install NVIDIA NIC drivers as part of [NVIDIA Network Operator](https://github.com/Mellanox/network-operator?tab=readme-ov-file#nvidia-network-operator) solution.
 
+> **Supported DOCA versions:** DOCA 3.6 and later. The sources are the `DOCA_BASE_SRC-*` archives, and the Dockerfiles refuse an earlier `D_DOCA_VERSION` with an explicit error. To build DOCA 3.5 or earlier, use the corresponding release branch.
+
 
 ## Prerequisites
 
@@ -65,25 +67,26 @@ Before building the container, you need to provide following parameters as `buil
 > version need to be specified to fetch the correct driver sources when building the driver container. check [^5] for more information.
 
 >[!NOTE]
-> DOCA 3.6 deprecated `install.pl` and publishes the driver sources as a flat archive of
-> source packages at `https://linux.mellanox.com/public/repo/doca/<doca>/SOURCES/mlnx_ofed/`.
-> RPM archives (RHEL and SLES) are named `MLNX_OFED_SRC-<doca>-<build>.tgz`, for example
+> DOCA 3.6 deprecated `install.pl`. The driver is built with NVIDIA's `doca-kernel-support`
+> tool (package `doca-extra`), which the Dockerfiles install from the DOCA repository and
+> the entrypoint runs at run time. The tool takes the driver sources as an archive of source
+> packages (`SRPMS/` for RPM distributions, `SOURCES/` for Debian), not as an installer tree.
+> The sources are published at `https://linux.mellanox.com/public/repo/doca/<doca>/SOURCES/mlnx_ofed/`.
+> RPM archives (RHEL, Rocky and SLES) are named `MLNX_OFED_SRC-<doca>-<build>.tgz`, for example
 > `MLNX_OFED_SRC-3.6.1-014000.tgz`. Debian archives (Ubuntu) insert `debian-`:
 > `MLNX_OFED_SRC-debian-<doca>-<build>.tgz`, for example
 > `MLNX_OFED_SRC-debian-3.6.1-014000.tgz`.
 > Each archive holds a single top-level directory (`MLNX_OFED_SRC-<doca>-<build>/`) with
 > `SRPMS/` (RPM) or `SOURCES/` (Debian) and no `install.pl`.
-> The driver container still builds via `install.pl`, so the installer scripts are vendored
-> under `vendor/mlnx_ofed/` and staged into the extracted archive at image build time. See
-> [vendor/mlnx_ofed/README.md](vendor/mlnx_ofed/README.md).
 > The Dockerfiles build that name from `D_DOCA_VERSION` and the numeric build suffix of
 > `D_OFED_VERSION` (`26.10-014000` selects build `014000`). Pass `D_OFED_URL_PATH` only
 > for a local archive or a different URL. The source directory is found by its content, not
 > its name, so `MLNX_OFED_SRC-*`, `DOCA_KERNEL_SRC-*` and the earlier `DOCA_BASE_SRC-*` layouts
 > (flat, or with `SRPMS/` / `SOURCES/`) are all accepted. If the public name is not found, the
 > earlier `DOCA_BASE_SRC-<doca>-<build>.tar.gz` name is tried.
-> Pre-3.6 `MLNX_OFED_SRC-*` archives remain supported and need no extra arguments: they
-> already bundle `install.pl`, so they are used as-is and the vendored copies are ignored.
+> See [docs/doca-kernel-support.md](docs/doca-kernel-support.md) for how the build works and how to run it by hand.
+> DOCA 3.5 and earlier (`install.pl` and the `MLNX_OFED_SRC-*` archives that bundle it) are no
+> longer supported on this branch; use the corresponding release branch.
 
 >[!IMPORTANT]
 > Check desired NVIDIA NIC drivers sources[^1] availability for designated container OS, only versions available on download page can be utilized  

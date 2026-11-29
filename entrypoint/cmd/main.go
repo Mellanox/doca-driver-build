@@ -79,9 +79,11 @@ func main() {
 
 	log.Info(fmt.Sprintf("Container full version: %s-%s", cfg.NvidiaNicDriverVer, cfg.NvidiaNicContainerVer))
 
-	if cfg.DKMSModeOverridden {
-		log.Info("USE_DKMS was ignored: this precompiled image was built with a fixed DKMS mode",
-			"requested", !cfg.UseDKMS, "effective", cfg.UseDKMS)
+	// DKMS support was removed: modules are always built for the running kernel and cached.
+	// Say so rather than silently producing static modules for someone who asked for DKMS.
+	if v, ok := os.LookupEnv("USE_DKMS"); ok && v != "" && v != "false" {
+		log.Info("USE_DKMS is no longer supported and is ignored; the driver is built for the running kernel",
+			"USE_DKMS", v)
 	}
 
 	if log.V(1).Enabled() {
