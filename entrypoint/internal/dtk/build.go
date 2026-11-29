@@ -18,18 +18,18 @@ package dtk
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
-	"github.com/kballard/go-shellquote"
 
 	"github.com/Mellanox/doca-driver-build/entrypoint/internal/config"
 	"github.com/Mellanox/doca-driver-build/entrypoint/internal/constants"
 	"github.com/Mellanox/doca-driver-build/entrypoint/internal/utils/cmd"
+	"github.com/Mellanox/doca-driver-build/entrypoint/internal/utils/doca"
 )
 
 // RunBuild executes the DTK driver build logic
@@ -37,27 +37,19 @@ func RunBuild(ctx context.Context, log logr.Logger, cfg config.Config, cmdHelper
 	log.Info("DTK driver build script start")
 
 	if cfg.DtkOcpStartCompileFlag == "" || cfg.DtkOcpDoneCompileFlag == "" ||
-		cfg.DtkOcpNicSharedDir == "" || cfg.DtkOcpCompiledDriverVer == "" {
-		err := fmt.Errorf("required DTK environment variables not set: %s, %s, %s, %s",
-			cfg.DtkOcpStartCompileFlag, cfg.DtkOcpDoneCompileFlag, cfg.DtkOcpNicSharedDir, cfg.DtkOcpCompiledDriverVer)
+		cfg.DtkOcpNicSharedDir == "" || cfg.DtkOcpCompiledDriverVer == "" ||
+		cfg.DtkOcpKernelVer == "" || cfg.DtkOcpDistro == "" {
+		err := fmt.Errorf("required DTK environment variables not set: %s, %s, %s, %s, %s, %s",
+			cfg.DtkOcpStartCompileFlag, cfg.DtkOcpDoneCompileFlag, cfg.DtkOcpNicSharedDir,
+			cfg.DtkOcpCompiledDriverVer, cfg.DtkOcpKernelVer, cfg.DtkOcpDistro)
 		log.Error(err, "aborting")
 		return err
 	}
 
-	// Install dependencies
-	// Req. for /install.pl script
-	log.Info("Installing perl")
-	if _, _, err := cmdHelper.RunCommand(ctx, "dnf", "install", "-y", "perl"); err != nil {
-		return fmt.Errorf("failed to install perl: %w", err)
-	}
-
-	// Req. for build
-	log.Info("Installing build dependencies")
-	deps := []string{"ethtool", "autoconf", "pciutils", "automake", "libtool", "python3-devel"}
-	args := append([]string{"install", "-y"}, deps...)
-	if _, _, err := cmdHelper.RunCommand(ctx, "dnf", args...); err != nil {
-		return fmt.Errorf("failed to install build dependencies: %w", err)
-	}
+	// Nothing is installed from a repository here. The driver-toolkit sees only the three
+	// UBI repos and has no entitlements, so anything not already in the image has to
+	// arrive as a file on the shared volume. What install.pl needed and this path does not
+	// -- perl, ethtool, pciutils, python3-devel -- is simply gone.
 
 	// Wait for start flag
 	retryDelay := 3 * time.Second
@@ -82,53 +74,15 @@ func RunBuild(ctx context.Context, log logr.Logger, cfg config.Config, cmdHelper
 
 	log.Info("Starting compilation of driver", "version", cfg.DtkOcpCompiledDriverVer)
 
-	// Construct install.pl command
-	// ${DTK_OCP_NIC_SHARED_DIR}/MLNX_OFED_SRC-${DTK_OCP_COMPILED_DRIVER_VER}/install.pl
-	installScript := filepath.Join(cfg.DtkOcpNicSharedDir, SourceDirName(cfg.DtkOcpCompiledDriverVer), "install.pl")
-
-	installArgs := []string{
-		installScript,
-		"--build-only",
-		"--kernel-only",
-		"--without-knem",
-		"--without-iser",
-		"--without-isert",
-		"--without-srp",
-		"--with-mlnx-tools",
-		"--copy-ifnames-udev",
+	if err := installBuildTooling(ctx, log, cfg, cmdHelper); err != nil {
+		return err
 	}
 
-	if !cfg.UseDKMS {
-		// Non-DKMS path: suppress DKMS source packages and produce only static
-		// kernel module packages (kmod-*).
-		installArgs = append(installArgs, "--disable-kmp", "--without-dkms")
-	}
-	// DKMS path (UseDKMS=true): neither --without-dkms nor --disable-kmp so that
-	// install.pl produces both the DKMS source package (for dkms add registration in
-	// the main container) and pre-compiled kmod binary packages (which the main
-	// container installs to place .ko files without needing kernel headers).
-
-	if cfg.AppendDriverBuildFlags != "" {
-		// Use shell-style parsing to handle quoted arguments correctly
-		flags, err := shellquote.Split(cfg.AppendDriverBuildFlags)
-		if err != nil {
-			return fmt.Errorf("failed to parse APPEND_DRIVER_BUILD_FLAGS: %w", err)
-		}
-		installArgs = append(installArgs, flags...)
+	if err := runDocaKernelSupport(ctx, log, cfg, cmdHelper); err != nil {
+		return err
 	}
 
-	// Execute build
-	log.Info("Executing build command", "command", installArgs[0], "args", installArgs[1:])
-	if _, _, err := cmdHelper.RunCommand(ctx, installArgs[0], installArgs[1:]...); err != nil {
-		// Check if error is context canceled
-		if ctx.Err() != nil {
-			log.Info("Build canceled by context")
-			return ctx.Err()
-		}
-		return fmt.Errorf("driver build failed: %w", err)
-	}
-
-	if err := ensureRPMsBuilt(filepath.Dir(installScript), cfg.DtkOcpStartCompileFlag); err != nil {
+	if err := ensureRPMsBuilt(PackagesDir(cfg.DtkOcpNicSharedDir, cfg.DtkOcpCompiledDriverVer), cfg.DtkOcpStartCompileFlag); err != nil {
 		return err
 	}
 
@@ -169,22 +123,168 @@ func startFlagIsCurrent(log logr.Logger, path string) bool {
 	return writtenForBoot
 }
 
-// ensureRPMsBuilt fails when the build tree holds no RPMs. install.pl may exit 0 without
-// producing any (e.g. its source tree was replaced mid-build), and recording success for such a
-// build would make every later restart skip it. The start flag is removed before the failure
-// flag is published, so a restarted sidecar waits instead of compiling the same tree while the
-// driver is still preparing the next attempt.
-func ensureRPMsBuilt(srcDir, startFlagPath string) error {
-	if HasBuiltRPMs(srcDir) {
+// ensureRPMsBuilt fails when the harvested packages directory holds no RPMs. The build can
+// exit 0 without producing any (e.g. its source archive was replaced mid-build), and
+// recording success for such a build would make every later restart skip it.
+func ensureRPMsBuilt(packagesDir, startFlagPath string) error {
+	if HasBuiltRPMs(packagesDir) {
 		return nil
 	}
-	msg := fmt.Sprintf("driver build produced no RPMs under %s", filepath.Join(srcDir, "RPMS"))
+	return failBuild(startFlagPath, fmt.Errorf("driver build produced no RPMs under %s", packagesDir))
+}
+
+// failBuild reports a build that finished without usable packages: it removes the start
+// flag and then publishes the failure flag, so the driver stops waiting and prepares another
+// attempt. Removing the start flag first makes a restarted sidecar wait instead of
+// compiling the same archive while the driver is still preparing the next one. It returns
+// cause so the caller can return it directly.
+func failBuild(startFlagPath string, cause error) error {
 	if err := os.Remove(startFlagPath); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("%s: %w", msg, err)
+		return fmt.Errorf("%s: %w", cause, err)
 	}
 	failFlag := filepath.Join(filepath.Dir(startFlagPath), constants.DtkFailedCompileFlag)
-	if err := PublishFlag(failFlag, []byte(msg)); err != nil {
-		return fmt.Errorf("%s: %w", msg, err)
+	if err := PublishFlag(failFlag, []byte(cause.Error())); err != nil {
+		return fmt.Errorf("%s: %w", cause, err)
 	}
-	return errors.New(msg)
+	return cause
+}
+
+// failureLogLines is how much of a failed doca-kernel-support run is logged.
+const failureLogLines = 60
+
+// buildDependencies are what doca-kernel-support's dependency check looks for, and the
+// staged RPMs that provide each. "createrepo_c-" also matches createrepo_c-libs.
+var buildDependencies = []struct{ capability, filePrefix string }{
+	{"createrepo", "createrepo_c-"},
+	{"kernel-abi-stablelists", "kernel-abi-stablelists-"},
+}
+
+// installBuildTooling makes doca-kernel-support runnable in a container that never
+// installed doca-extra.
+//
+// Two separate gaps are closed. The tool's own files are copied to the absolute path it
+// expects, because RES_FOLDER is a constant inside the script and it reads
+// find-provides.ksyms from underneath it -- it cannot be run from the shared volume. And
+// createrepo_c and kernel-abi-stablelists are installed from staged RPMs, because the
+// tool's dependency check would otherwise try to dnf-install them and fail: they are
+// absent from the UBI repos the driver-toolkit can see.
+func installBuildTooling(ctx context.Context, log logr.Logger, cfg config.Config, cmdHelper cmd.Interface) error {
+	// Each dependency is checked on its own, so a driver-toolkit that ships one of them
+	// still gets the other installed. Guarding per package also lets a restarted sidecar
+	// skip the work, and makes this a no-op if a future driver-toolkit ships both.
+	stagedDeps, globErr := filepath.Glob(filepath.Join(cfg.DtkOcpNicSharedDir, constants.DtkBuildDepsDirName, "*.rpm"))
+	if globErr != nil {
+		return fmt.Errorf("failed to list staged build dependencies: %w", globErr)
+	}
+	var toInstall []string
+	for _, dep := range buildDependencies {
+		if _, _, err := cmdHelper.RunCommand(ctx, "rpm", "-q", "--whatprovides", dep.capability); err == nil {
+			continue
+		}
+		var found []string
+		for _, rpm := range stagedDeps {
+			if strings.HasPrefix(filepath.Base(rpm), dep.filePrefix) {
+				found = append(found, rpm)
+			}
+		}
+		if len(found) == 0 {
+			return fmt.Errorf("no build dependency RPMs staged for %s in %s",
+				dep.capability, filepath.Join(cfg.DtkOcpNicSharedDir, constants.DtkBuildDepsDirName))
+		}
+		toInstall = append(toInstall, found...)
+	}
+	if len(toInstall) > 0 {
+		log.Info("Installing staged build dependencies", "count", len(toInstall))
+		args := append([]string{"-Uvh", "--replacepkgs"}, toInstall...)
+		if _, _, err := cmdHelper.RunCommand(ctx, "rpm", args...); err != nil {
+			return fmt.Errorf("failed to install staged build dependencies: %w", err)
+		}
+	}
+
+	if _, _, err := cmdHelper.RunCommand(ctx, "mkdir", "-p", doca.ResourcesDir); err != nil {
+		return fmt.Errorf("failed to create %s: %w", doca.ResourcesDir, err)
+	}
+
+	stagedTools := filepath.Join(cfg.DtkOcpNicSharedDir, constants.DtkToolsDirName)
+	for _, dest := range doca.StagedFiles {
+		rel, err := filepath.Rel(doca.ToolsDir, dest)
+		if err != nil {
+			return fmt.Errorf("failed to resolve staged tool path %s: %w", dest, err)
+		}
+		src := filepath.Join(stagedTools, rel)
+		log.V(1).Info("Installing build tool", "from", src, "to", dest)
+		if _, _, err := cmdHelper.RunCommand(ctx, "install", "-m", "0755", src, dest); err != nil {
+			return fmt.Errorf("failed to install %s: %w", dest, err)
+		}
+	}
+
+	return nil
+}
+
+// runDocaKernelSupport builds the modules and leaves the results where the driver
+// container can find them.
+//
+// The tool builds under a mktemp directory it chooses itself and reports only on stdout,
+// so locating and harvesting the output has to happen here rather than on the other side
+// of the shared volume.
+func runDocaKernelSupport(ctx context.Context, log logr.Logger, cfg config.Config, cmdHelper cmd.Interface) error {
+	archive := filepath.Join(cfg.DtkOcpNicSharedDir, constants.DtkSourceArchiveName)
+
+	// -s rather than -k: it names the source tree directly, which disambiguates the
+	// standard kernel from an RT one, and avoids depending on the /lib/modules/<ver>/build
+	// symlink that -k resolves through.
+	//
+	// --dirty preserves packages/<kver>/<component>/; without it the loose packages are
+	// deleted in favor of the doca-kernel-repo wrapper, which would then have to be
+	// unpacked again.
+	//
+	// No --distro: unlike the driver container, whose image base is pinned independently
+	// of the node, the driver-toolkit is built for the exact RHCOS it runs on, so its own
+	// /etc/os-release is the authority the tool should read.
+	args := []string{
+		"--verbose", "--dirty",
+		"-s", filepath.Join("/usr/src/kernels", cfg.DtkOcpKernelVer),
+		"--tarfile", archive,
+	}
+
+	log.Info("Executing build command", "command", doca.KernelSupportBin, "args", args)
+	stdout, stderr, err := cmdHelper.RunCommand(ctx, doca.KernelSupportBin, args...)
+
+	// The work directory is parsed before the error is checked: it holds the extracted
+	// sources, build files and debug packages, and the sidecar lives on after this
+	// returns, so it must not be left behind on success or on failure.
+	topDir := doca.ParseTopDir(stdout)
+	if topDir != "" {
+		defer func() {
+			if rmErr := os.RemoveAll(topDir); rmErr != nil {
+				log.V(1).Info("Failed to clean doca-kernel-support work directory", "path", topDir, "error", rmErr)
+			}
+		}()
+	}
+
+	if err != nil {
+		if ctx.Err() != nil {
+			log.Info("Build canceled by context")
+			return ctx.Err()
+		}
+		log.Info("doca-kernel-support failed, last lines of its output",
+			"stdout", doca.Tail(stdout, failureLogLines), "stderr", doca.Tail(stderr, failureLogLines))
+		return fmt.Errorf("driver build failed: %w", err)
+	}
+
+	if topDir == "" {
+		return fmt.Errorf("could not determine doca-kernel-support work directory from its output")
+	}
+
+	destDir := PackagesDir(cfg.DtkOcpNicSharedDir, cfg.DtkOcpCompiledDriverVer)
+	harvest := doca.HarvestScript(doca.PackagesDir(topDir, cfg.DtkOcpKernelVer), "rpm", destDir)
+	if _, _, err := cmdHelper.RunCommand(ctx, "sh", "-c", harvest); err != nil {
+		// The tool exited 0 but left nothing to publish. That is a failed build, not a crash:
+		// publish the failure flag so the driver does not wait out its timeout.
+		return failBuild(cfg.DtkOcpStartCompileFlag,
+			fmt.Errorf("failed to collect packages built by doca-kernel-support: %w", err))
+	}
+
+	log.Info("Published packages to the shared volume", "dir", destDir)
+	return nil
 }
