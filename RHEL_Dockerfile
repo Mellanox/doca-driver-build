@@ -109,16 +109,18 @@ ARG D_OFED_SRC_TYPE=""
 # Up to DOCA 3.5 the sources ship as MLNX_OFED_SRC-<ofed-version>.tgz, which bundles
 # install.pl. From DOCA 3.6 they are published at
 # https://linux.mellanox.com/public/repo/doca/<doca>/SOURCES/mlnx_ofed/
-# as DOCA_BASE_SRC-<doca>-<build>.tar.gz
-# (for example DOCA_BASE_SRC-3.6.0-069000.tar.gz) and contain no installer.
-# <build> is the numeric suffix of D_OFED_VERSION (26.10-069000 -> 069000), or the
-# suffix already present on D_DOCA_VERSION (3.6.0-069000). The fetch below builds that
+# as MLNX_OFED_SRC-<doca>-<build>.tgz
+# (for example MLNX_OFED_SRC-3.6.1-014000.tgz). The archive holds a single top-level
+# directory with SRPMS/ and contains no installer. Earlier builds published the same
+# content as DOCA_BASE_SRC-<doca>-<build>.tar.gz, which is tried if the public name is absent.
+# <build> is the numeric suffix of D_OFED_VERSION (26.10-014000 -> 014000), or the
+# suffix already present on D_DOCA_VERSION (3.6.1-014000). The fetch below builds that
 # name unless D_OFED_URL_PATH is a local archive or a full URL.
 # Both layouts are detected and handled below.
 ARG D_OFED_SRC_ARCHIVE="MLNX_OFED_SRC-${D_OFED_SRC_TYPE}${D_OFED_VERSION}.tgz"
 ARG D_OFED_URL_DEFAULT="${D_OFED_BASE_URL}/${D_OFED_SRC_ARCHIVE}"
 # Local context file or full URL. Jenkins and Kaniko pass the archive copied into
-# the build context (ofed_src.tgz, DOCA_BASE_SRC-....tar.gz). Left unset, ADD
+# the build context (ofed_src.tgz, MLNX_OFED_SRC-....tgz). Left unset, ADD
 # copies README.md and the fetch below replaces it with the public archive.
 ARG D_OFED_URL_PATH="README.md"
 
@@ -170,6 +172,7 @@ RUN set -eux && \
     if [ "${D_OFED_URL_PATH}" = "README.md" ]; then \
         src="${D_OFED_URL_DEFAULT}" && \
         legacy="${D_OFED_BASE_URL}/MLNX_OFED_SRC-${D_OFED_SRC_TYPE}${D_OFED_VERSION}.tgz" && \
+        fallback="" && \
         doca_major=$(printf '%s' "${D_DOCA_VERSION}" | cut -d. -f1) && \
         doca_minor=$(printf '%s' "${D_DOCA_VERSION}" | cut -d. -f2 | cut -d- -f1) && \
         doca_base=$(printf '%s' "${D_DOCA_VERSION}" | cut -d- -f1) && \
@@ -180,17 +183,24 @@ RUN set -eux && \
                 ofed_build=$(printf '%s' "${D_OFED_VERSION}" | cut -d- -f2-) && \
                 case "$ofed_build" in \
                   ''|*[!0-9]*) \
-                    echo "error: DOCA ${D_DOCA_VERSION} archives are named DOCA_BASE_SRC-${D_OFED_SRC_TYPE}${doca_base}-<build>.tar.gz; set D_OFED_VERSION to <ofed>-<build> (for example 26.10-069000) or pass D_OFED_URL_PATH" >&2 && \
+                    echo "error: DOCA ${D_DOCA_VERSION} archives are named MLNX_OFED_SRC-${D_OFED_SRC_TYPE}${doca_base}-<build>.tgz; set D_OFED_VERSION to <ofed>-<build> (for example 26.10-014000) or pass D_OFED_URL_PATH" >&2 && \
                     exit 1 ;; \
                   *) doca_full="${doca_base}-${ofed_build}" ;; \
                 esac ;; \
             esac && \
             base=$(printf '%s' "${D_OFED_BASE_URL}" | sed "s#/doca/${D_DOCA_VERSION}/#/doca/${doca_base}/#") && \
-            src="${base}/DOCA_BASE_SRC-${D_OFED_SRC_TYPE}${doca_full}.tar.gz" ; \
+            src="${base}/MLNX_OFED_SRC-${D_OFED_SRC_TYPE}${doca_full}.tgz" && \
+            fallback="${base}/DOCA_BASE_SRC-${D_OFED_SRC_TYPE}${doca_full}.tar.gz" ; \
         fi && \
         echo "Using OFED source: ${src}" && \
-        printf '%s\n' "$src" > ofed_src_resolved && \
-        curl -fsSL -o doca_base_src "$src" ; \
+        if ! curl -fsSL -o doca_base_src "$src"; then \
+            if [ -n "${fallback}" ] && echo "Not found, trying ${fallback}" && curl -fsSL -o doca_base_src "$fallback"; then \
+                src="${fallback}"; \
+            else \
+                echo "error: could not download ${src}" >&2 && exit 1; \
+            fi; \
+        fi && \
+        printf '%s\n' "$src" > ofed_src_resolved ; \
     else \
         echo "Using OFED source: ${D_OFED_URL_PATH}" && \
         printf '%s\n' "${D_OFED_URL_PATH}" > ofed_src_resolved ; \
@@ -198,9 +208,10 @@ RUN set -eux && \
 
 # Up to DOCA 3.5 the archive extracts to MLNX_OFED_SRC-<ofed-version>/ complete with
 # install.pl, landing directly at NVIDIA_NIC_DRIVER_PATH with no further work needed.
-# DOCA 3.6 deprecated install.pl and ships a flat DOCA_BASE_SRC-* directory of SRPMs
-# instead, so that layout is reshaped into the tree the build expects and the vendored
-# scripts are staged into it. See vendor/mlnx_ofed/README.md.
+# DOCA 3.6 deprecated install.pl and ships a single top-level directory (MLNX_OFED_SRC-<doca>-<build>,
+# or the earlier flat DOCA_BASE_SRC-*) of SRPMs instead. That directory is found by its
+# content, reshaped into the tree the build expects, and the vendored scripts are staged
+# into it. See vendor/mlnx_ofed/README.md.
 COPY vendor/mlnx_ofed /opt/mlnx_ofed
 RUN set -eux && \
     resolved=$(cat ofed_src_resolved 2>/dev/null || printf '%s' "${D_OFED_URL_PATH}") && \
@@ -210,13 +221,13 @@ RUN set -eux && \
     else \
         tar -xzf doca_base_src && rm -f doca_base_src; \
     fi && \
-    src_dir=$(find . -maxdepth 1 -type d -name 'DOCA_BASE_SRC-*' | head -1) && \
+    src_dir=$(/opt/mlnx_ofed/find_src_dir.sh . rpm) && \
     if [ -n "${src_dir}" ]; then \
         /opt/mlnx_ofed/stage_src_tree.sh "${src_dir}" "${NVIDIA_NIC_DRIVER_PATH}" rpm; \
     elif [ -f "${NVIDIA_NIC_DRIVER_PATH}/install.pl" ]; then \
         echo "Using legacy source tree with bundled install.pl: ${NVIDIA_NIC_DRIVER_PATH}"; \
     else \
-        echo "error: ${resolved} yielded neither a DOCA_BASE_SRC-* directory nor ${NVIDIA_NIC_DRIVER_PATH}/install.pl" >&2; \
+        echo "error: ${resolved} yielded neither a driver source directory (with SRPMS/) nor ${NVIDIA_NIC_DRIVER_PATH}/install.pl" >&2; \
         exit 1; \
     fi
 
