@@ -1,11 +1,15 @@
 # Vendored MLNX_OFED installer scripts
 
-DOCA 3.6 deprecated `install.pl`: the `DOCA_BASE_SRC-*` source archives are now a flat
-directory of source packages and no longer ship `install.pl`, `common.pl` or
-`uninstall.sh`. The driver container still builds via `install.pl` for this release, so
-the scripts are vendored here and staged into the extracted source tree at image build
-time by `stage_src_tree.sh`.
+DOCA 3.6 deprecated `install.pl`: the published `MLNX_OFED_SRC-[debian-]<doca>-<build>.tgz`
+source archives hold a single top-level directory of source packages (`SRPMS/` for RPM,
+`SOURCES/` for Debian) and no longer ship `install.pl`, `common.pl` or `uninstall.sh`. The
+driver container still builds via `install.pl` for this release, so the scripts are vendored
+here and staged into the extracted source tree at image build time.
 
+| Script | Purpose |
+| --- | --- |
+| `find_src_dir.sh <root> <rpm\|deb>` | Prints the single top-level directory under `<root>` that holds source packages and has no `install.pl`. Matches by content, so the directory name (`MLNX_OFED_SRC-*`, `DOCA_KERNEL_SRC-*`, `DOCA_BASE_SRC-*`) does not matter. |
+| `stage_src_tree.sh <dir> <target> <rpm\|deb>` | Moves that directory to `<target>` and copies the scripts in. Accepts the nested layout (`SRPMS/` or `SOURCES/` inside) and the earlier flat layout (packages directly in the directory). |
 ## Provenance
 
 Taken from the last MLNX_OFED source archives that shipped them, `OFED-internal-26.07-0.7.7`
