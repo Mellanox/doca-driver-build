@@ -67,16 +67,21 @@ Before building the container, you need to provide following parameters as `buil
 >[!NOTE]
 > DOCA 3.6 deprecated `install.pl` and publishes the driver sources as a flat archive of
 > source packages at `https://linux.mellanox.com/public/repo/doca/<doca>/SOURCES/mlnx_ofed/`.
-> RPM archives (RHEL and SLES) are named `DOCA_BASE_SRC-<doca>-<build>.tar.gz`, for example
-> `DOCA_BASE_SRC-3.6.0-069000.tar.gz`. Debian archives (Ubuntu) insert `debian-`:
-> `DOCA_BASE_SRC-debian-<doca>-<build>.tar.gz`, for example
-> `DOCA_BASE_SRC-debian-3.6.0-069000.tar.gz`.
+> RPM archives (RHEL and SLES) are named `MLNX_OFED_SRC-<doca>-<build>.tgz`, for example
+> `MLNX_OFED_SRC-3.6.1-014000.tgz`. Debian archives (Ubuntu) insert `debian-`:
+> `MLNX_OFED_SRC-debian-<doca>-<build>.tgz`, for example
+> `MLNX_OFED_SRC-debian-3.6.1-014000.tgz`.
+> Each archive holds a single top-level directory (`MLNX_OFED_SRC-<doca>-<build>/`) with
+> `SRPMS/` (RPM) or `SOURCES/` (Debian) and no `install.pl`.
 > The driver container still builds via `install.pl`, so the installer scripts are vendored
 > under `vendor/mlnx_ofed/` and staged into the extracted archive at image build time. See
 > [vendor/mlnx_ofed/README.md](vendor/mlnx_ofed/README.md).
 > The Dockerfiles build that name from `D_DOCA_VERSION` and the numeric build suffix of
-> `D_OFED_VERSION` (`26.10-069000` selects build `069000`). Pass `D_OFED_URL_PATH` only
-> for a local archive or a different URL; the extracted directory is discovered automatically.
+> `D_OFED_VERSION` (`26.10-014000` selects build `014000`). Pass `D_OFED_URL_PATH` only
+> for a local archive or a different URL. The source directory is found by its content, not
+> its name, so `MLNX_OFED_SRC-*`, `DOCA_KERNEL_SRC-*` and the earlier `DOCA_BASE_SRC-*` layouts
+> (flat, or with `SRPMS/` / `SOURCES/`) are all accepted. If the public name is not found, the
+> earlier `DOCA_BASE_SRC-<doca>-<build>.tar.gz` name is tried.
 > Pre-3.6 `MLNX_OFED_SRC-*` archives remain supported and need no extra arguments: they
 > already bundle `install.pl`, so they are used as-is and the vendored copies are ignored.
 
@@ -169,6 +174,20 @@ Rocky builds use `Rocky_Dockerfile` and do not need a DriverToolKit image or an 
     --target precompiled .
 ```
 
+**Ubuntu example (DOCA 3.6.1)**:
+```bash
+# docker build \
+    --build-arg D_OS=ubuntu24.04 \
+    --build-arg D_ARCH=x86_64 \
+    --build-arg D_BASE_IMAGE=ubuntu:24.04 \
+    --build-arg D_KERNEL_VER=6.8.0-147-generic \
+    --build-arg D_DOCA_VERSION=3.6.1 \
+    --build-arg D_OFED_VERSION=26.10-014000 \
+    --tag doca3.6.1-26.10-014000-0-6.8.0-147-generic-ubuntu24.04-amd64 \
+    -f Ubuntu_Dockerfile \
+    --target precompiled .
+```
+
 **SLES example**:
 ```bash
 # docker build \
@@ -234,8 +253,8 @@ sudo dnf config-manager --set-disabled docker-ce-stable
   Pre-3.6 example:
   `https://linux.mellanox.com/public/repo/doca/3.2.0/SOURCES/mlnx_ofed/MLNX_OFED_SRC-debian-25.10-1.2.8.0.tgz`
   DOCA 3.6 publishes under `https://linux.mellanox.com/public/repo/doca/3.6.0/SOURCES/mlnx_ofed/`:
-  `DOCA_BASE_SRC-3.6.0-069000.tar.gz` (RHEL and SLES) and
-  `DOCA_BASE_SRC-debian-3.6.0-069000.tar.gz` (Ubuntu).
+  `MLNX_OFED_SRC-3.6.0-070000.tgz` (RHEL and SLES) and
+  `MLNX_OFED_SRC-debian-3.6.0-070000.tgz` (Ubuntu); DOCA 3.6.1 publishes build `014000`.
   The build number is the numeric suffix of `D_OFED_VERSION`.
   Override `D_OFED_BASE_URL` if the publishing path for your DOCA release differs from the default.
   Override `D_OFED_URL_PATH` for a local archive or a different URL.
