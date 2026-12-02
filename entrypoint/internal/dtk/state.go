@@ -21,6 +21,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/Mellanox/doca-driver-build/entrypoint/internal/constants"
 )
 
 // PublishFlag atomically replaces path with data. Readers see either the previous
@@ -89,11 +91,22 @@ func StartFlagWrittenForBoot(readFile func(path string) ([]byte, error), path, b
 	return contents == bootID, nil
 }
 
-// HasBuiltRPMs reports whether the build tree contains at least one RPM under
-// RPMS/redhat-release-*/<arch>/. install.pl can exit 0 with an empty RPMS directory
-// when its source tree is removed mid-build, so the exit code alone is not proof of success.
-func HasBuiltRPMs(srcDir string) bool {
-	matches, err := filepath.Glob(filepath.Join(srcDir, "RPMS", "redhat-release-*", "*", "*.rpm"))
+// packagesDirNameReplacer makes a driver version safe to use as a directory name.
+var packagesDirNameReplacer = strings.NewReplacer(".", "_", "-", "_", "/", "_")
+
+// PackagesDir returns where the sidecar harvests the packages it built for driverVersion.
+// The shared directory is per kernel and outlives driver upgrades, so the version is part of
+// the path: packages from another driver version can then never be mixed into this
+// version's inventory, and a rollback still finds its own packages.
+func PackagesDir(sharedDir, driverVersion string) string {
+	return filepath.Join(sharedDir, constants.DtkPackagesDirName, packagesDirNameReplacer.Replace(driverVersion))
+}
+
+// HasBuiltRPMs reports whether packagesDir, where the sidecar harvests the packages doca-kernel-support
+// built, holds at least one RPM. The tool can exit 0 without producing any, so the exit code
+// alone is not proof of success.
+func HasBuiltRPMs(packagesDir string) bool {
+	matches, err := filepath.Glob(filepath.Join(packagesDir, "*.rpm"))
 	return err == nil && len(matches) > 0
 }
 

@@ -9,7 +9,6 @@ ARG D_KERNEL_VER="5.14.0-427.42.1.el9_4.x86_64"
 ARG D_OFED_SRC_DOWNLOAD_PATH="/run/mellanox/src"
 ARG OFED_SRC_LOCAL_DIR=${D_OFED_SRC_DOWNLOAD_PATH}/MLNX_OFED_SRC-${D_OFED_VERSION}
 ARG STIG_COMPLIANT=false
-ARG D_ENABLE_DKMS=false
 
 # Final clean image. Keep the tag on the same minor as D_OS.
 # Quay publishes every minor; Docker Hub's rockylinux tags stop at 9.3 plus a
@@ -53,8 +52,8 @@ ARG D_OS
 # at this minor so kernel-devel and the compiler come from the same release.
 # The current minor is under /pub/rocky/<version>; older minors move to
 # /vault/rocky/<version> and 404 on the pub URL.
-# install.pl names its RPM output directory from the package that owns
-# /etc/os-release, so keep rocky-release and rocky-repos from being replaced.
+# doca-kernel-support reads the distro from /etc/os-release and names the packages after
+# it (.rocky9u4), so keep rocky-release and rocky-repos from being replaced.
 # rocky-repos requires the exact rocky-gpg-keys build it was installed with.
 RUN set -eux && \
     case "${D_OS}" in \
@@ -98,18 +97,26 @@ ARG D_CONTAINER_VER
 ARG D_OFED_SRC_DOWNLOAD_PATH
 ARG STIG_COMPLIANT
 ARG D_OS
+ARG D_ARCH
 
 # Stage args
 ARG D_OFED_BASE_URL="https://linux.mellanox.com/public/repo/doca/${D_DOCA_VERSION}/SOURCES/mlnx_ofed"
 ARG D_OFED_SRC_TYPE=""
 
-# Up to DOCA 3.5 the sources ship as MLNX_OFED_SRC-<ofed-version>.tgz, which bundles
-# install.pl; from 3.6 on they ship as DOCA_BASE_SRC-<doca-version>-<build-number>.tar.gz
-# with no installer. This default composes the legacy name because the 3.6 build number cannot
-# be derived from D_DOCA_VERSION, so 3.6+ callers must pass the exact archive name or path via
-# D_OFED_URL_PATH. Both layouts are detected and handled below.
-ARG D_OFED_SRC_ARCHIVE="MLNX_OFED_SRC-${D_OFED_SRC_TYPE}${D_OFED_VERSION}.tgz"
-ARG D_OFED_URL_PATH="${D_OFED_BASE_URL}/${D_OFED_SRC_ARCHIVE}"  # although argument name says URL, local compressed archives may also be used (intended for internal use)
+# The sources are published at
+# https://linux.mellanox.com/public/repo/doca/<doca>/SOURCES/mlnx_ofed/
+# as MLNX_OFED_SRC-<doca>-<build>.tgz
+# (for example MLNX_OFED_SRC-3.6.1-014000.tgz). The archive holds a single top-level
+# directory with SRPMS/ and contains no installer. Earlier builds published the same
+# content as DOCA_BASE_SRC-<doca>-<build>.tar.gz, which is tried if the public name is absent.
+# <build> is the numeric suffix of D_OFED_VERSION (26.10-014000 -> 014000), or the
+# suffix already present on D_DOCA_VERSION (3.6.1-014000). The fetch below builds that
+# name unless D_OFED_URL_PATH is a local archive or a full URL.
+# DOCA 3.5 and earlier are not supported here; build them from their release branch.
+# Local context file or full URL. Jenkins and Kaniko pass the archive copied into
+# the build context (ofed_src.tgz, MLNX_OFED_SRC-....tgz). Left unset, ADD
+# copies README.md and the fetch below replaces it with the public archive.
+ARG D_OFED_URL_PATH="README.md"
 
 ENV NVIDIA_NIC_DRIVER_VER=${D_OFED_VERSION}
 ENV NVIDIA_NIC_CONTAINER_VER=${D_CONTAINER_VER}
@@ -117,45 +124,139 @@ ENV NVIDIA_NIC_DRIVER_PATH="${D_OFED_SRC_DOWNLOAD_PATH}/MLNX_OFED_SRC-${D_OFED_V
 
 WORKDIR /root
 # elfutils-libelf-devel is in CRB (PowerTools on Rocky 8), enabled in the base stage.
-# DKMS is in EPEL, also enabled there. Both are inherited by driver-builder.
-# DKMS is always installed in the dynamic (sources) image; install.pl is invoked at
-# container runtime and may build DKMS-enabled packages.
+# createrepo_c, binutils, kernel-abi-stablelists and kernel-headers are what
+# doca-kernel-support's rpm_install_build_deps checks for; it installs whatever is missing
+# itself, which is exactly the network access this list exists to avoid.
+# Inherited by driver-builder.
 RUN set -x && \
     dnf install -y \
     autoconf python3-devel ethtool automake pciutils libtool hostname dracut \
     elfutils-libelf-devel kernel-rpm-macros numactl-libs lsof rpm-build patch \
-    gcc make bison flex \
-    dkms
+    gcc make bison flex createrepo_c binutils kernel-abi-stablelists kernel-headers
 
 # Download NVIDIA NIC driver
 RUN mkdir -p ${D_OFED_SRC_DOWNLOAD_PATH}
 WORKDIR ${D_OFED_SRC_DOWNLOAD_PATH}
-# Fixed destination name: ADD unpacks a local archive into a directory of this name, and
-# writes a plain file of this name when fetching a URL. The archive's own top-level
-# directory is discovered afterwards, so its exact version is not needed here.
+# ADD is what Kaniko, docker, and podman already use. A context file is unpacked
+# when it is a tar; a full URL is stored as a file. The default source is
+# README.md, plain text so ADD does not unpack it. ADD cannot pick the archive
+# name from the DOCA version, so the next step downloads the public archive
+# when that default is still the source.
 ADD ${D_OFED_URL_PATH} doca_base_src
-
-# Up to DOCA 3.5 the archive extracts to MLNX_OFED_SRC-<ofed-version>/ complete with
-# install.pl, landing directly at NVIDIA_NIC_DRIVER_PATH with no further work needed.
-# DOCA 3.6 deprecated install.pl and ships a flat DOCA_BASE_SRC-* directory of SRPMs
-# instead, so that layout is reshaped into the tree the build expects and the vendored
-# scripts are staged into it. See vendor/mlnx_ofed/README.md.
-COPY vendor/mlnx_ofed /opt/mlnx_ofed
 RUN set -eux && \
+    if [ "${D_OFED_URL_PATH}" = "README.md" ]; then \
+        doca_major=$(printf '%s' "${D_DOCA_VERSION}" | cut -d. -f1) && \
+        doca_minor=$(printf '%s' "${D_DOCA_VERSION}" | cut -d. -f2 | cut -d- -f1) && \
+        doca_base=$(printf '%s' "${D_DOCA_VERSION}" | cut -d- -f1) && \
+        if ! { [ "$doca_major" -gt 3 ] || { [ "$doca_major" -eq 3 ] && [ "$doca_minor" -ge 6 ]; }; }; then \
+            echo "error: DOCA ${D_DOCA_VERSION} is not supported by this branch: it builds DOCA 3.6 and later. Build older releases from their release branch." >&2 && \
+            exit 1; \
+        fi && \
+        case "${D_DOCA_VERSION}" in \
+          *-*) doca_full="${D_DOCA_VERSION}" ;; \
+          *) \
+            ofed_build=$(printf '%s' "${D_OFED_VERSION}" | cut -d- -f2-) && \
+            case "$ofed_build" in \
+              ''|*[!0-9]*) \
+                echo "error: DOCA ${D_DOCA_VERSION} archives are named MLNX_OFED_SRC-${D_OFED_SRC_TYPE}${doca_base}-<build>.tgz; set D_OFED_VERSION to <ofed>-<build> (for example 26.10-014000) or pass D_OFED_URL_PATH" >&2 && \
+                exit 1 ;; \
+              *) doca_full="${doca_base}-${ofed_build}" ;; \
+            esac ;; \
+        esac && \
+        base=$(printf '%s' "${D_OFED_BASE_URL}" | sed "s#/doca/${D_DOCA_VERSION}/#/doca/${doca_base}/#") && \
+        src="${base}/MLNX_OFED_SRC-${D_OFED_SRC_TYPE}${doca_full}.tgz" && \
+        fallback="${base}/DOCA_BASE_SRC-${D_OFED_SRC_TYPE}${doca_full}.tar.gz" && \
+        echo "Using OFED source: ${src}" && \
+        if ! curl -fsSL -o doca_base_src "$src"; then \
+            if [ -n "${fallback}" ] && echo "Not found, trying ${fallback}" && curl -fsSL -o doca_base_src "$fallback"; then \
+                src="${fallback}"; \
+            else \
+                echo "error: could not download ${src}" >&2 && exit 1; \
+            fi; \
+        fi && \
+        printf '%s\n' "$src" > ofed_src_resolved ; \
+    else \
+        echo "Using OFED source: ${D_OFED_URL_PATH}" && \
+        printf '%s\n' "${D_OFED_URL_PATH}" > ofed_src_resolved ; \
+    fi
+
+# The archive extracts to a single top-level directory of SRPMs (MLNX_OFED_SRC-<doca>-<build>,
+# or the earlier DOCA_BASE_SRC-*). That directory is found by its content, reshaped into the
+# tree the build expects. See scripts/src/README.md.
+COPY scripts/src /opt/src-tools
+RUN set -eux && \
+    resolved=$(cat ofed_src_resolved 2>/dev/null || printf '%s' "${D_OFED_URL_PATH}") && \
+    rm -f ofed_src_resolved && \
     if [ -d doca_base_src ]; then \
         mv doca_base_src/* . && rmdir doca_base_src; \
     else \
         tar -xzf doca_base_src && rm -f doca_base_src; \
     fi && \
-    src_dir=$(find . -maxdepth 1 -type d -name 'DOCA_BASE_SRC-*' | head -1) && \
+    src_dir=$(/opt/src-tools/find_src_dir.sh . rpm) && \
     if [ -n "${src_dir}" ]; then \
-        /opt/mlnx_ofed/stage_src_tree.sh "${src_dir}" "${NVIDIA_NIC_DRIVER_PATH}" rpm; \
-    elif [ -f "${NVIDIA_NIC_DRIVER_PATH}/install.pl" ]; then \
-        echo "Using legacy source tree with bundled install.pl: ${NVIDIA_NIC_DRIVER_PATH}"; \
+        /opt/src-tools/stage_src_tree.sh "${src_dir}" "${NVIDIA_NIC_DRIVER_PATH}" rpm; \
     else \
-        echo "error: ${D_OFED_URL_PATH} yielded neither a DOCA_BASE_SRC-* directory nor ${NVIDIA_NIC_DRIVER_PATH}/install.pl" >&2; \
+        echo "error: ${resolved} did not contain a driver source directory (with SRPMS/)" >&2; \
         exit 1; \
     fi
+
+# Install doca-kernel-support, the supported replacement for install.pl.
+#
+# doca-extra Requires doca-ofed-source, which supplies its own copy of the source archive
+# (DOCA_KERNEL_SRC-<version>.tgz). We build from our own pinned archive via -t, so that copy
+# is deleted: it is a duplicate, and it is also the tool's *default* source, so removing it
+# turns a dropped -t into a loud failure rather than a silent build of the wrong version.
+#
+# The DOCA RPM repos are published per distro family and major version. There is no Rocky
+# repo for x86_64 (rockylinux9.2 holds only arm64-dpu), and doca-extra is a noarch shell
+# script, so the RHEL repo of the same major is used. The tool itself reads the distro from
+# /etc/os-release, so it still builds as rocky:<version>.
+#
+# Note there is no MLNX_KO_NO_STRIP patch here, unlike Ubuntu: that assignment lives in the
+# tool's deb_build only, and the RPM path already strips into a separate -debuginfo package.
+# Where doca-extra comes from. Left empty, it is the repository of this DOCA version and OS
+# under D_DOCA_REPO_BASE. doca-extra only supplies the build script, so the sources, which are
+# what determine the driver version, still come from the archive. Set D_DOCA_REPO_URL to use a
+# specific repository.
+# Root of the DOCA repository tree (<base>/<version>/<os>/<arch>). Point it at an internal
+# mirror, e.g. https://doca-repo-prod.nvidia.com/public/repo/doca, to build unreleased versions.
+ARG D_DOCA_REPO_BASE="https://linux.mellanox.com/public/repo/doca"
+ARG D_DOCA_REPO_URL=""
+# A DOCA version may lack the repository for one OS (not every OS is built for every release),
+# but doca-extra and doca-ofed-source are noarch and the same on all of them, so the repository
+# of D_DOCA_REPO_DONOR_OS stands in for it. D_DOCA_REPO_FALLBACK (opt-in, e.g. "latest") is a
+# last resort that installs an older release's pair, which may not match these sources.
+ARG D_DOCA_REPO_DONOR_OS="rhel9"
+ARG D_DOCA_REPO_FALLBACK=""
+RUN set -eux; \
+    MAJOR_VER=$(echo "${D_OS}" | sed 's/^rocky\([0-9]*\).*/\1/'); \
+    repo_arch=$(case "${D_ARCH}" in aarch64|arm64) echo arm64-sbsa ;; *) echo "${D_ARCH}" ;; esac); \
+    repo_base="${D_DOCA_REPO_BASE%/}"; \
+    DOCA_REPO_URL="${D_DOCA_REPO_URL}"; \
+    if [ -z "${DOCA_REPO_URL}" ]; then \
+        doca_ver="${D_DOCA_VERSION%%-*}"; \
+        DOCA_REPO_URL="${repo_base}/${doca_ver}/rhel${MAJOR_VER}/${repo_arch}"; \
+        if ! curl -fsSL -o /dev/null "${DOCA_REPO_URL}/RPM-GPG-KEY-doca"; then \
+            donor_url="${repo_base}/${doca_ver}/${D_DOCA_REPO_DONOR_OS}/${repo_arch}"; \
+            if curl -fsSL -o /dev/null "${donor_url}/RPM-GPG-KEY-doca"; then \
+                echo "warning: DOCA ${D_DOCA_VERSION} has no rhel${MAJOR_VER} repository; installing doca-extra and doca-ofed-source (noarch, identical on every OS) from its ${D_DOCA_REPO_DONOR_OS} repository instead" >&2; \
+                DOCA_REPO_URL="${donor_url}"; \
+            elif [ -n "${D_DOCA_REPO_FALLBACK}" ]; then \
+                echo "warning: no ${D_DOCA_VERSION} repository found; installing doca-extra from the ${D_DOCA_REPO_FALLBACK} repository instead" >&2; \
+                DOCA_REPO_URL="${repo_base}/${D_DOCA_REPO_FALLBACK}/rhel${MAJOR_VER}/${repo_arch}"; \
+            else \
+                echo "error: no DOCA ${D_DOCA_VERSION} repository under ${repo_base} (tried rhel${MAJOR_VER} and ${D_DOCA_REPO_DONOR_OS}); set D_DOCA_REPO_BASE or D_DOCA_REPO_URL" >&2; \
+                exit 1; \
+            fi; \
+        fi; \
+    fi; \
+    rpm --import "${DOCA_REPO_URL}/RPM-GPG-KEY-doca"; \
+    printf '[doca]\nname=DOCA\nbaseurl=%s\nenabled=1\ngpgcheck=1\ngpgkey=%s/RPM-GPG-KEY-doca\n' \
+        "${DOCA_REPO_URL}" "${DOCA_REPO_URL}" > /etc/yum.repos.d/doca.repo; \
+    dnf install -y doca-extra; \
+    rm -f /opt/mellanox/doca/tools/resources/DOCA_KERNEL_SRC-*.tgz; \
+    dnf clean all; \
+    test -x /opt/mellanox/doca/tools/doca-kernel-support
 
 WORKDIR /root
 ADD ./dtk_nic_driver_build.sh /root/dtk_nic_driver_build.sh
@@ -185,36 +286,85 @@ FROM driver-src AS driver-builder
 ARG D_OS
 ARG D_KERNEL_VER
 ARG OFED_SRC_LOCAL_DIR
-ARG D_ENABLE_DKMS
 ARG D_BUILD_EXTRA_ARGS
 
-# kernel-devel ships the headers and /lib/modules/<kver>/build. Repos are already
+# kernel-devel ships the headers and /usr/src/kernels/<kver>. Repos are already
 # pinned to the D_OS minor, which is where that exact NEVRA is published.
-# install.pl treats Rocky as the matching RHEL release (rocky-release-9.4 is
-# parsed as RHEL9.4). Passing --distro rocky9.4 skips those package rules.
-# The DKMS branch omits --copy-ifnames-udev. The vendored rpm/install.pl sets
-# build_dkms_packages=0 for that flag, so the image would ship non-DKMS RPMs
-# while NVIDIA_NIC_DRIVER_DKMS_ENABLED=true and setupDKMS would fail on the
-# missing dkms.conf. --build-only returns before the udev copy, so the flag
-# would not copy rules in this build either. The non-DKMS branch keeps it
-# together with --without-dkms.
 RUN set -eux && \
-    case "$D_ENABLE_DKMS" in \
-        true|false) ;; \
-        *) echo "error: D_ENABLE_DKMS must be exactly 'true' or 'false', got '$D_ENABLE_DKMS'" >&2; exit 1 ;; \
-    esac && \
     dnf install -y "kernel-devel-${D_KERNEL_VER}" && \
-    if [ ! -e "/lib/modules/${D_KERNEL_VER}/build" ]; then \
-        mkdir -p "/lib/modules/${D_KERNEL_VER}" && \
-        ln -sfn "/usr/src/kernels/${D_KERNEL_VER}" "/lib/modules/${D_KERNEL_VER}/build"; \
-    fi && \
-    test -f "/lib/modules/${D_KERNEL_VER}/build/Makefile" && \
-    OFED_DISTRO=$(echo "${D_OS}" | sed 's/^rocky/rhel/') && \
-    if [ "$D_ENABLE_DKMS" = "true" ]; then \
-        ${OFED_SRC_LOCAL_DIR}/install.pl --without-depcheck --distro ${OFED_DISTRO} --kernel ${D_KERNEL_VER} --kernel-sources /lib/modules/${D_KERNEL_VER}/build --kernel-only --build-only --without-iser --without-srp --without-isert --without-knem --without-xpmem --without-xpmem-modules --without-xpmem-dkms --with-mlnx-tools ${D_BUILD_EXTRA_ARGS}; \
-    else \
-        ${OFED_SRC_LOCAL_DIR}/install.pl --without-depcheck --distro ${OFED_DISTRO} --kernel ${D_KERNEL_VER} --kernel-sources /lib/modules/${D_KERNEL_VER}/build --kernel-only --build-only --without-iser --without-srp --without-isert --without-knem --without-xpmem --without-xpmem-modules --with-mlnx-tools --copy-ifnames-udev --without-dkms ${D_BUILD_EXTRA_ARGS}; \
-    fi
+    test -f "/usr/src/kernels/${D_KERNEL_VER}/Makefile"
+
+# Build the static kernel modules with doca-kernel-support, installed in the driver-src stage.
+# Build toolchain (gcc, make, rpm-build, createrepo_c, ...) is inherited from driver-src.
+#
+# The tool has no --without-<pkg>: it builds every component whose sources are in the
+# archive. Components are therefore excluded by leaving their sources out of the archive
+# handed to --tarfile, the same way the entrypoint does it for the sources image
+# (buildDriverWithDocaKernelSupport). The tool also requires the archive's top-level
+# directory to be named DOCA_KERNEL_SRC-<version>, hence the tar --transform.
+#
+# Default exclusions are what the install.pl build excluded. mlnx-nfsrdma and mlnx-nvme stay
+# in: this image is built once and ENABLE_NFSRDMA is decided at run time.
+#
+# D_BUILD_EXTRA_ARGS used to carry install.pl flags. It is still honoured for its
+# --without-<component>[-modules|-dkms] entries; anything else is install.pl syntax the
+# tool does not accept, so it is reported and ignored.
+#
+# The target kernel is named with -s <kernel source tree>: -k would need
+# /lib/modules/<kver>/build, which belongs to the kernel package this image does not
+# install, while kernel-devel provides /usr/src/kernels/<kver>. The tool reads the distro
+# from /etc/os-release, which already matches D_OS.
+#
+# mlnx-tools is not built by the tool, so it is rebuilt from its source RPM afterwards,
+# unless --without-mlnx-tools excludes it.
+# --dirty keeps packages/<kver>/ instead of replacing it with the doca-kernel-repo wrapper.
+# Everything is collected in /driver-packages, which the precompiled stage copies from.
+RUN set -eux; \
+    ofed_dir="${OFED_SRC_LOCAL_DIR}"; \
+    ofed_name=$(basename "${ofed_dir}"); \
+    version="${ofed_name#MLNX_OFED_SRC-}"; \
+    kernel_src="/usr/src/kernels/${D_KERNEL_VER}"; \
+    exclude="iser isert srp knem xpmem kernel-mft virtiofs fwctl"; \
+    for flag in ${D_BUILD_EXTRA_ARGS:-}; do \
+        case "${flag}" in \
+            --without-*) \
+                component="${flag#--without-}"; \
+                component="${component%-modules}"; \
+                component="${component%-dkms}"; \
+                exclude="${exclude} ${component}" ;; \
+            *) echo "warning: ignoring D_BUILD_EXTRA_ARGS entry '${flag}': it is install.pl syntax, which doca-kernel-support does not accept" >&2 ;; \
+        esac; \
+    done; \
+    set --; \
+    for component in ${exclude}; do \
+        set -- "$@" "--exclude=*/SRPMS/${component}-[0-9]*.src.rpm"; \
+    done; \
+    tar czf /tmp/DOCA_KERNEL_SRC.tgz "$@" \
+        "--transform=s,^${ofed_name},DOCA_KERNEL_SRC-${version}," \
+        -C "$(dirname "${ofed_dir}")" "${ofed_name}"; \
+    rc=0; \
+    /opt/mellanox/doca/tools/doca-kernel-support --verbose --dirty \
+        -s "${kernel_src}" --tarfile /tmp/DOCA_KERNEL_SRC.tgz \
+        > /tmp/doca-kernel-support.log 2>&1 || rc=$?; \
+    cat /tmp/doca-kernel-support.log; \
+    [ "${rc}" -eq 0 ]; \
+    top_dir=$(sed -n 's/.*Building under \([^ ]*\).*/\1/p' /tmp/doca-kernel-support.log | head -1); \
+    test -n "${top_dir}"; \
+    mkdir -p /driver-packages; \
+    find "${top_dir}/packages/${D_KERNEL_VER}" -name '*.rpm' \
+        ! -name '*debuginfo*' ! -name '*debugsource*' -exec cp {} /driver-packages/ \; ; \
+    test -n "$(ls /driver-packages/*.rpm 2>/dev/null)"; \
+    rm -rf "${top_dir}" /tmp/DOCA_KERNEL_SRC.tgz; \
+    case " ${exclude} " in \
+        *" mlnx-tools "*) echo "mlnx-tools excluded by D_BUILD_EXTRA_ARGS, not building it" ;; \
+        *) tools_srpm=$(ls "${ofed_dir}"/SRPMS/mlnx-tools-[0-9]*.src.rpm | head -1); \
+           mkdir /tmp/mlnx-tools-build; \
+           rpmbuild --rebuild --define "_topdir /tmp/mlnx-tools-build" --define "_rpmdir /tmp/mlnx-tools-build" \
+               --define "_build_name_fmt %%{NAME}-%%{VERSION}-%%{RELEASE}.%%{ARCH}.rpm" "${tools_srpm}"; \
+           mv /tmp/mlnx-tools-build/mlnx-tools*.rpm /driver-packages/; \
+           rm -rf /tmp/mlnx-tools-build ;; \
+    esac; \
+    ls -l /driver-packages
 
 ###################################
 # Stage: Install precompiled driver
@@ -229,40 +379,18 @@ ARG D_ARCH
 ARG D_KERNEL_VER
 ARG D_OFED_VERSION
 ARG D_CONTAINER_VER
-ARG OFED_SRC_LOCAL_DIR
-ARG D_ENABLE_DKMS
 
 ENV NVIDIA_NIC_DRIVER_VER=${D_OFED_VERSION}
 ENV NVIDIA_NIC_DRIVER_PATH=""
 ENV NVIDIA_NIC_CONTAINER_VER=${D_CONTAINER_VER}
-# Canonical true/false matching install.pl ([ "$D_ENABLE_DKMS" = "true" ]).
-# Reject TRUE/1/yes so Go cannot parse them as enabled against non-DKMS packages.
-RUN case "$D_ENABLE_DKMS" in \
-        true|false) ;; \
-        *) echo "error: D_ENABLE_DKMS must be exactly 'true' or 'false', got '$D_ENABLE_DKMS'" >&2; exit 1 ;; \
-    esac
-ENV NVIDIA_NIC_DRIVER_DKMS_ENABLED=${D_ENABLE_DKMS}
+COPY --from=driver-builder /driver-packages/*.rpm /root/
 
-# install.pl writes RPMs under RPMS/<pkg-owning-/etc/os-release>/<arch>/.
-# On Rocky that package is rocky-release.
-# mlnx-ofa_kernel-dkms %post runs `dkms install` for the builder's uname -r and
-# exits with its status. That kernel is the Docker VM's, not D_KERNEL_VER, so the
-# script fails the image build. Skip scriptlets for DKMS; startup runs dkms build
-# for the host kernel. Non-DKMS %post only runs depmod, which this stage repeats.
-COPY --from=driver-builder ${OFED_SRC_LOCAL_DIR}/RPMS/rocky-release-*/${D_ARCH}/*.rpm /root/
-
-RUN if [ "$D_ENABLE_DKMS" = "true" ]; then \
-        rpm -ivh --nodeps --noscripts /root/*.rpm; \
-    else \
-        rpm -ivh --nodeps /root/*.rpm; \
-    fi
+RUN rpm -ivh --nodeps /root/*.rpm
 
 # Fresh image: its mirrorlist follows the latest Rocky minor, so repeat the base
 # stage pin and vault fallback before installing. Otherwise runtime libraries,
-# the DKMS compiler, and kernel-devel can come from a newer minor than D_OS.
-# CRB (PowerTools on 8) is enabled here. kernel-devel's scriptlet only links
-# /lib/modules/<kver>/build when that directory already exists, so create the
-# link dkms build looks up and require its Makefile.
+# runtime libraries can come from a newer minor than D_OS.
+# CRB (PowerTools on 8) is enabled here.
 RUN set -eux && \
     case "${D_OS}" in \
         rocky[0-9]*) ;; \
@@ -287,19 +415,8 @@ RUN set -eux && \
     dnf install -y \
         pciutils hostname ethtool \
         jq iproute kmod procps-ng udev \
-        nfs-utils && \
-    if [ "$D_ENABLE_DKMS" = "true" ]; then \
-        dnf install -y epel-release && \
-        dnf install -y dkms gcc make bison flex elfutils-libelf-devel "kernel-devel-${D_KERNEL_VER}" && \
-        if [ ! -e "/lib/modules/${D_KERNEL_VER}/build" ]; then \
-            mkdir -p "/lib/modules/${D_KERNEL_VER}" && \
-            ln -sfn "/usr/src/kernels/${D_KERNEL_VER}" "/lib/modules/${D_KERNEL_VER}/build"; \
-        fi && \
-        test -f "/lib/modules/${D_KERNEL_VER}/build/Makefile"; \
-    fi
+        nfs-utils
 
-# DKMS packages install sources under /usr/src and do not create this directory.
-# Non-DKMS RPMs do. Create it so touch and depmod succeed for both.
 # The empty files keep modprobe from warning, then depmod registers the modules.
 RUN mkdir -p /lib/modules/${D_KERNEL_VER} && \
     touch /lib/modules/${D_KERNEL_VER}/modules.order /lib/modules/${D_KERNEL_VER}/modules.builtin && \

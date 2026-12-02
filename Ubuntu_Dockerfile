@@ -8,7 +8,6 @@ ARG D_KERNEL_VER="5.15.0-25-generic"
 ARG D_OFED_SRC_DOWNLOAD_PATH="/run/mellanox/src"
 ARG OFED_SRC_LOCAL_DIR=${D_OFED_SRC_DOWNLOAD_PATH}/MLNX_OFED_SRC-${D_OFED_VERSION}
 ARG STIG_COMPLIANT=false
-ARG D_ENABLE_DKMS=false
 
 # Common for build and final clean image of precompiled driver container
 ARG D_BASE_IMAGE="ubuntu:22.04"
@@ -80,6 +79,7 @@ FROM base AS driver-src
 
 # Inherited global args
 ARG D_OS
+ARG D_ARCH
 ARG D_DOCA_VERSION
 ARG D_OFED_VERSION
 ARG D_OFED_SRC_DOWNLOAD_PATH
@@ -88,8 +88,7 @@ ARG D_OFED_SRC_DOWNLOAD_PATH
 ARG D_OFED_BASE_URL="https://linux.mellanox.com/public/repo/doca/${D_DOCA_VERSION}/SOURCES/mlnx_ofed"
 ARG D_OFED_SRC_TYPE="debian-"
 
-# Up to DOCA 3.5 the sources ship as MLNX_OFED_SRC-debian-<ofed-version>.tgz, which bundles
-# install.pl. From DOCA 3.6 they are published at
+# The sources are published at
 # https://linux.mellanox.com/public/repo/doca/<doca>/SOURCES/mlnx_ofed/
 # as MLNX_OFED_SRC-debian-<doca>-<build>.tgz
 # (for example MLNX_OFED_SRC-debian-3.6.1-014000.tgz). The archive holds a single top-level
@@ -99,9 +98,26 @@ ARG D_OFED_SRC_TYPE="debian-"
 # <build> is the numeric suffix of D_OFED_VERSION (26.10-014000 -> 014000), or the
 # suffix already present on D_DOCA_VERSION (3.6.1-014000). The fetch below builds that
 # name unless D_OFED_URL_PATH is a local archive or a full URL.
-# Both layouts are detected and handled below.
-ARG D_OFED_SRC_ARCHIVE="MLNX_OFED_SRC-${D_OFED_SRC_TYPE}${D_OFED_VERSION}.tgz"
-ARG D_OFED_URL_DEFAULT="${D_OFED_BASE_URL}/${D_OFED_SRC_ARCHIVE}"
+# DOCA 3.5 and earlier are not supported here; build them from their release branch.
+
+# Kept separate from D_OFED_BASE_URL on purpose: that one is routinely overridden to point
+# at a local *.tgz for internal builds, and the DOCA package repo still has to be reachable
+# when it is.
+# Where doca-extra comes from. Left empty, it is the repository of this DOCA version and OS
+# under D_DOCA_REPO_BASE. doca-extra only supplies the build script, so the sources, which are
+# what determine the driver version, still come from the archive. Set D_DOCA_REPO_URL to use a
+# specific repository.
+# Root of the DOCA repository tree (<base>/<version>/<os>/<arch>). Point it at an internal
+# mirror, e.g. https://doca-repo-prod.nvidia.com/public/repo/doca, to build unreleased versions.
+ARG D_DOCA_REPO_BASE="https://linux.mellanox.com/public/repo/doca"
+ARG D_DOCA_REPO_URL=""
+# A DOCA version may lack the repository for one OS (not every OS is built for every release),
+# but doca-extra and doca-ofed-source are noarch and the same on all of them, so the repository
+# of D_DOCA_REPO_DONOR_OS stands in for it. D_DOCA_REPO_FALLBACK (opt-in, e.g. "latest") is a
+# last resort that installs an older release's pair, which may not match these sources.
+ARG D_DOCA_REPO_DONOR_OS="ubuntu24.04"
+ARG D_DOCA_REPO_FALLBACK=""
+
 # Local context file or full URL. Jenkins and Kaniko pass the archive copied into
 # the build context (ofed_src.tgz, MLNX_OFED_SRC-....tgz). Left unset, ADD
 # copies README.md and the fetch below replaces it with the public archive.
@@ -123,7 +139,8 @@ RUN set -x && \
     DEBIAN_FRONTEND=noninteractive apt-get -yq -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" install curl \
     dkms make autoconf autotools-dev chrpath automake hostname debhelper dh-exec gcc$GCC_VER quilt libc6-dev build-essential pkg-config ubuntu-advantage-tools \
     bison flex libelf-dev zstd && \
-# On Ubuntu 24.04+ dkms is >= 3.0; the dh_dkms helper moved out of the dkms package into a
+# dkms is a build dependency of the mlnx-ofed-kernel source package, not a runtime feature
+# (DKMS support was removed). On Ubuntu 24.04+ dkms is >= 3.0; the dh_dkms helper moved out of the dkms package into a
 # standalone dh-dkms package. mlnx-ofed-kernel's Build-Depends is "dh-dkms | dkms (<< 3.0)",
 # so dpkg-buildpackage fails on Noble+ unless dh-dkms is installed. Older Ubuntu releases
 # don't ship dh-dkms (and don't need it), so guard the install on the distro. \
@@ -149,28 +166,27 @@ WORKDIR ${D_OFED_SRC_DOWNLOAD_PATH}
 ADD ${D_OFED_URL_PATH} doca_base_src
 RUN set -eux && \
     if [ "${D_OFED_URL_PATH}" = "README.md" ]; then \
-        src="${D_OFED_URL_DEFAULT}" && \
-        legacy="${D_OFED_BASE_URL}/MLNX_OFED_SRC-${D_OFED_SRC_TYPE}${D_OFED_VERSION}.tgz" && \
-        fallback="" && \
         doca_major=$(printf '%s' "${D_DOCA_VERSION}" | cut -d. -f1) && \
         doca_minor=$(printf '%s' "${D_DOCA_VERSION}" | cut -d. -f2 | cut -d- -f1) && \
         doca_base=$(printf '%s' "${D_DOCA_VERSION}" | cut -d- -f1) && \
-        if [ "$src" = "$legacy" ] && { [ "$doca_major" -gt 3 ] || { [ "$doca_major" -eq 3 ] && [ "$doca_minor" -ge 6 ]; }; }; then \
-            case "${D_DOCA_VERSION}" in \
-              *-*) doca_full="${D_DOCA_VERSION}" ;; \
-              *) \
-                ofed_build=$(printf '%s' "${D_OFED_VERSION}" | cut -d- -f2-) && \
-                case "$ofed_build" in \
-                  ''|*[!0-9]*) \
-                    echo "error: DOCA ${D_DOCA_VERSION} archives are named MLNX_OFED_SRC-${D_OFED_SRC_TYPE}${doca_base}-<build>.tgz; set D_OFED_VERSION to <ofed>-<build> (for example 26.10-014000) or pass D_OFED_URL_PATH" >&2 && \
-                    exit 1 ;; \
-                  *) doca_full="${doca_base}-${ofed_build}" ;; \
-                esac ;; \
-            esac && \
-            base=$(printf '%s' "${D_OFED_BASE_URL}" | sed "s#/doca/${D_DOCA_VERSION}/#/doca/${doca_base}/#") && \
-            src="${base}/MLNX_OFED_SRC-${D_OFED_SRC_TYPE}${doca_full}.tgz" && \
-            fallback="${base}/DOCA_BASE_SRC-${D_OFED_SRC_TYPE}${doca_full}.tar.gz" ; \
+        if ! { [ "$doca_major" -gt 3 ] || { [ "$doca_major" -eq 3 ] && [ "$doca_minor" -ge 6 ]; }; }; then \
+            echo "error: DOCA ${D_DOCA_VERSION} is not supported by this branch: it builds DOCA 3.6 and later. Build older releases from their release branch." >&2 && \
+            exit 1; \
         fi && \
+        case "${D_DOCA_VERSION}" in \
+          *-*) doca_full="${D_DOCA_VERSION}" ;; \
+          *) \
+            ofed_build=$(printf '%s' "${D_OFED_VERSION}" | cut -d- -f2-) && \
+            case "$ofed_build" in \
+              ''|*[!0-9]*) \
+                echo "error: DOCA ${D_DOCA_VERSION} archives are named MLNX_OFED_SRC-${D_OFED_SRC_TYPE}${doca_base}-<build>.tgz; set D_OFED_VERSION to <ofed>-<build> (for example 26.10-014000) or pass D_OFED_URL_PATH" >&2 && \
+                exit 1 ;; \
+              *) doca_full="${doca_base}-${ofed_build}" ;; \
+            esac ;; \
+        esac && \
+        base=$(printf '%s' "${D_OFED_BASE_URL}" | sed "s#/doca/${D_DOCA_VERSION}/#/doca/${doca_base}/#") && \
+        src="${base}/MLNX_OFED_SRC-${D_OFED_SRC_TYPE}${doca_full}.tgz" && \
+        fallback="${base}/DOCA_BASE_SRC-${D_OFED_SRC_TYPE}${doca_full}.tar.gz" && \
         echo "Using OFED source: ${src}" && \
         if ! curl -fsSL -o doca_base_src "$src"; then \
             if [ -n "${fallback}" ] && echo "Not found, trying ${fallback}" && curl -fsSL -o doca_base_src "$fallback"; then \
@@ -185,13 +201,10 @@ RUN set -eux && \
         printf '%s\n' "${D_OFED_URL_PATH}" > ofed_src_resolved ; \
     fi
 
-# Up to DOCA 3.5 the archive extracts to MLNX_OFED_SRC-<ofed-version>/ complete with
-# install.pl, landing directly at NVIDIA_NIC_DRIVER_PATH with no further work needed.
-# DOCA 3.6 deprecated install.pl and ships a single top-level directory (MLNX_OFED_SRC-<doca>-<build>,
-# or the earlier flat DOCA_BASE_SRC-*) of upstream tarballs instead. That directory is found
-# by its content, reshaped into the tree the build expects, and the vendored scripts are
-# staged into it. See vendor/mlnx_ofed/README.md.
-COPY vendor/mlnx_ofed /opt/mlnx_ofed
+# The archive extracts to a single top-level directory of SRPMs (MLNX_OFED_SRC-<doca>-<build>,
+# or the earlier DOCA_BASE_SRC-*). That directory is found by its content, reshaped into the
+# tree the build expects. See scripts/src/README.md.
+COPY scripts/src /opt/src-tools
 RUN set -eux && \
     resolved=$(cat ofed_src_resolved 2>/dev/null || printf '%s' "${D_OFED_URL_PATH}") && \
     rm -f ofed_src_resolved && \
@@ -200,15 +213,73 @@ RUN set -eux && \
     else \
         tar -xzf doca_base_src && rm -f doca_base_src; \
     fi && \
-    src_dir=$(/opt/mlnx_ofed/find_src_dir.sh . deb) && \
+    src_dir=$(/opt/src-tools/find_src_dir.sh . deb) && \
     if [ -n "${src_dir}" ]; then \
-        /opt/mlnx_ofed/stage_src_tree.sh "${src_dir}" "${NVIDIA_NIC_DRIVER_PATH}" deb; \
-    elif [ -f "${NVIDIA_NIC_DRIVER_PATH}/install.pl" ]; then \
-        echo "Using legacy source tree with bundled install.pl: ${NVIDIA_NIC_DRIVER_PATH}"; \
+        /opt/src-tools/stage_src_tree.sh "${src_dir}" "${NVIDIA_NIC_DRIVER_PATH}" deb; \
     else \
-        echo "error: ${resolved} yielded neither a driver source directory (with SOURCES/) nor ${NVIDIA_NIC_DRIVER_PATH}/install.pl" >&2; \
+        echo "error: ${resolved} did not contain a driver source directory (with SOURCES/)" >&2; \
         exit 1; \
     fi
+
+# Install doca-kernel-support, the supported replacement for install.pl.
+#
+# doca-extra Depends on doca-ofed-source, which supplies its own copy of the source archive
+# (DOCA_KERNEL_SRC-*.tgz). We build from our own pinned archive via -t, so that copy is
+# deleted: it is a duplicate, and it is also the tool's *default* source, so removing it
+# turns a dropped -t into a loud failure rather than a silent build of the wrong version.
+# The glob matches the tool's own default (DOCA_KERNEL_SRC-*.tgz).
+# (DOCA <= 3.5 shipped MLNX_OFED_*.tgz and a get_mlnx_ofed_version helper instead; neither
+# exists from DOCA 3.6, where the tool reads the version from the archive's top-level
+# directory, which the entrypoint names DOCA_KERNEL_SRC-<version> when it assembles it.)
+RUN set -eux; \
+    repo_arch=$(case "${D_ARCH}" in aarch64|arm64) echo arm64-sbsa ;; *) echo "${D_ARCH}" ;; esac); \
+    repo_base="${D_DOCA_REPO_BASE%/}"; \
+    DOCA_REPO_URL="${D_DOCA_REPO_URL}"; \
+    if [ -z "${DOCA_REPO_URL}" ]; then \
+        doca_ver="${D_DOCA_VERSION%%-*}"; \
+        DOCA_REPO_URL="${repo_base}/${doca_ver}/${D_OS}/${repo_arch}"; \
+        if ! curl -fsSL -o /dev/null "${DOCA_REPO_URL}/doca_keyring.gpg"; then \
+            donor_url="${repo_base}/${doca_ver}/${D_DOCA_REPO_DONOR_OS}/${repo_arch}"; \
+            if curl -fsSL -o /dev/null "${donor_url}/doca_keyring.gpg"; then \
+                echo "warning: DOCA ${D_DOCA_VERSION} has no ${D_OS} repository; installing doca-extra and doca-ofed-source (noarch, identical on every OS) from its ${D_DOCA_REPO_DONOR_OS} repository instead" >&2; \
+                DOCA_REPO_URL="${donor_url}"; \
+            elif [ -n "${D_DOCA_REPO_FALLBACK}" ]; then \
+                echo "warning: no ${D_DOCA_VERSION} repository found; installing doca-extra from the ${D_DOCA_REPO_FALLBACK} repository instead" >&2; \
+                DOCA_REPO_URL="${repo_base}/${D_DOCA_REPO_FALLBACK}/${D_OS}/${repo_arch}"; \
+            else \
+                echo "error: no DOCA ${D_DOCA_VERSION} repository under ${repo_base} (tried ${D_OS} and ${D_DOCA_REPO_DONOR_OS}); set D_DOCA_REPO_BASE or D_DOCA_REPO_URL" >&2; \
+                exit 1; \
+            fi; \
+        fi; \
+    fi; \
+    curl -fsSL "${DOCA_REPO_URL}/doca_keyring.gpg" -o /usr/share/keyrings/doca.gpg; \
+    echo "deb [signed-by=/usr/share/keyrings/doca.gpg] ${DOCA_REPO_URL}/ ./" \
+        > /etc/apt/sources.list.d/doca.list; \
+    apt-get update; \
+    DEBIAN_FRONTEND=noninteractive apt-get -yq install doca-extra; \
+    rm -f /opt/mellanox/doca/tools/resources/DOCA_KERNEL_SRC-*.tgz; \
+    rm -rf /var/lib/apt/lists/*; \
+    test -x /opt/mellanox/doca/tools/doca-kernel-support
+
+# deb_build() hardcodes MLNX_KO_NO_STRIP="1", opting out of the stripping debian/rules does
+# by default. That inflates mlnx-ofed-kernel-modules from 53MB to 131MB (571MB installed),
+# so clearing it restores parity with what install.pl produced. The same override_dh_strip
+# target also hosts the WITH_MOD_SIGN hook, so this is a prerequisite for ever signing here.
+#
+# Patching at image build time rather than at runtime is deliberate: if a future doca-extra
+# drops this assignment, the image build fails loudly instead of every node silently
+# shipping a 131MB package.
+RUN set -eux; \
+    grep -q 'MLNX_KO_NO_STRIP="1"' /opt/mellanox/doca/tools/doca-kernel-support; \
+    sed -i 's/MLNX_KO_NO_STRIP="1"/MLNX_KO_NO_STRIP="0"/' \
+        /opt/mellanox/doca/tools/doca-kernel-support; \
+    grep -q 'MLNX_KO_NO_STRIP="0"' /opt/mellanox/doca/tools/doca-kernel-support
+
+# Note: component selection is deliberately NOT done here. doca-kernel-support has no
+# --without-<pkg> and instead skips components whose sources are absent, but which
+# components are wanted depends on ENABLE_NFSRDMA, which is a runtime setting that can
+# differ between pod restarts of the same image. The archive it builds from is therefore
+# assembled at runtime; see buildDriverWithDocaKernelSupport.
 
 WORKDIR /root
 
@@ -228,27 +299,76 @@ ARG D_KERNEL_VER
 ARG OFED_SRC_LOCAL_DIR
 # Additional local arg (for precompiled CI)
 ARG D_BUILD_EXTRA_ARGS
-ARG D_ENABLE_DKMS
 
 # Driver build manadatory packages
 RUN set -x && \
     apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get -yq -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" install linux-image-${D_KERNEL_VER} linux-headers-${D_KERNEL_VER}
 
-# Build driver. When D_ENABLE_DKMS=true, install.pl produces DKMS-enabled .deb packages
-# (source + dkms.conf under /usr/src/<module>-<version>/). When false, --without-dkms is used.
-# Only the exact string "true" enables DKMS; reject other values so they cannot produce
-# non-DKMS packages while the runtime bool parser treats them as enabled.
-RUN set -x && \
-    case "$D_ENABLE_DKMS" in \
-        true|false) ;; \
-        *) echo "error: D_ENABLE_DKMS must be exactly 'true' or 'false', got '$D_ENABLE_DKMS'" >&2; exit 1 ;; \
-    esac && \
-    if [ "$D_ENABLE_DKMS" = "true" ]; then \
-        ${OFED_SRC_LOCAL_DIR}/install.pl --without-depcheck --distro ${D_OS} --kernel ${D_KERNEL_VER} --kernel-only --build-only --copy-ifnames-udev --with-mlnx-tools --without-knem-modules --without-srp-modules --without-kernel-mft-modules --without-iser-modules --without-isert-modules ${D_BUILD_EXTRA_ARGS}; \
-    else \
-        ${OFED_SRC_LOCAL_DIR}/install.pl --without-depcheck --distro ${D_OS} --without-dkms --kernel ${D_KERNEL_VER} --kernel-only --build-only --copy-ifnames-udev --with-mlnx-tools --without-knem-modules --without-srp-modules --without-kernel-mft-modules --without-iser-modules --without-isert-modules ${D_BUILD_EXTRA_ARGS}; \
-    fi
+# Build the static kernel modules with doca-kernel-support, installed in the driver-src stage.
+#
+# The tool has no --without-<pkg>: it builds every component whose sources are in the
+# archive. Components are therefore excluded by leaving their sources out of the archive
+# handed to --tarfile, the same way the entrypoint does it for the sources image
+# (buildDriverWithDocaKernelSupport). The tool also requires the archive's top-level
+# directory to be named DOCA_KERNEL_SRC-<version>, hence the tar --transform.
+#
+# Default exclusions are what the install.pl build excluded. mlnx-nfsrdma, mlnx-nvme and
+# xpmem stay in: this image is built once and ENABLE_NFSRDMA is decided at run time.
+#
+# D_BUILD_EXTRA_ARGS used to carry install.pl flags. It is still honoured for its
+# --without-<component>[-modules|-dkms] entries (the CI passes --without-mlnx-nvme-modules);
+# anything else is install.pl syntax the tool does not accept, so it is reported and ignored.
+#
+# mlnx-tools is not built by the tool, so it is built from its source package afterwards,
+# unless --without-mlnx-tools excludes it.
+# --dirty keeps packages/<kver>/ instead of replacing it with the doca-kernel-repo wrapper.
+# Everything is collected in /driver-packages, which the precompiled stage copies from.
+RUN set -eux; \
+    ofed_dir="${OFED_SRC_LOCAL_DIR}"; \
+    ofed_name=$(basename "${ofed_dir}"); \
+    version="${ofed_name#MLNX_OFED_SRC-}"; \
+    exclude="iser isert srp knem kernel-mft virtiofs fwctl"; \
+    for flag in ${D_BUILD_EXTRA_ARGS:-}; do \
+        case "${flag}" in \
+            --without-*) \
+                component="${flag#--without-}"; \
+                component="${component%-modules}"; \
+                component="${component%-dkms}"; \
+                exclude="${exclude} ${component}" ;; \
+            *) echo "warning: ignoring D_BUILD_EXTRA_ARGS entry '${flag}': it is install.pl syntax, which doca-kernel-support does not accept" >&2 ;; \
+        esac; \
+    done; \
+    set --; \
+    for component in ${exclude}; do \
+        set -- "$@" "--exclude=*/SOURCES/${component}_*"; \
+    done; \
+    tar czf /tmp/DOCA_KERNEL_SRC.tgz "$@" \
+        "--transform=s,^${ofed_name},DOCA_KERNEL_SRC-${version}," \
+        -C "$(dirname "${ofed_dir}")" "${ofed_name}"; \
+    rc=0; \
+    /opt/mellanox/doca/tools/doca-kernel-support --verbose --dirty \
+        --kernel "${D_KERNEL_VER}" --tarfile /tmp/DOCA_KERNEL_SRC.tgz \
+        > /tmp/doca-kernel-support.log 2>&1 || rc=$?; \
+    cat /tmp/doca-kernel-support.log; \
+    [ "${rc}" -eq 0 ]; \
+    top_dir=$(sed -n 's/.*Building under \([^ ]*\).*/\1/p' /tmp/doca-kernel-support.log | head -1); \
+    test -n "${top_dir}"; \
+    mkdir -p /driver-packages; \
+    find "${top_dir}/packages/${D_KERNEL_VER}" -name '*.deb' \
+        ! -name '*debuginfo*' ! -name '*debugsource*' -exec cp {} /driver-packages/ \; ; \
+    test -n "$(ls /driver-packages/*.deb 2>/dev/null)"; \
+    rm -rf "${top_dir}" /tmp/DOCA_KERNEL_SRC.tgz; \
+    case " ${exclude} " in \
+        *" mlnx-tools "*) echo "mlnx-tools excluded by D_BUILD_EXTRA_ARGS, not building it" ;; \
+        *) tools_src=$(ls "${ofed_dir}"/SOURCES/mlnx-tools_*.orig.t* | head -1); \
+           mkdir /tmp/mlnx-tools-build; \
+           tar xf "${tools_src}" -C /tmp/mlnx-tools-build; \
+           (cd /tmp/mlnx-tools-build/mlnx-tools-* && dpkg-buildpackage -us -uc -b); \
+           mv /tmp/mlnx-tools-build/mlnx-tools*.deb /driver-packages/; \
+           rm -rf /tmp/mlnx-tools-build ;; \
+    esac; \
+    ls -l /driver-packages
 
 ###################################
 # Stage: Install precompiled driver
@@ -260,32 +380,19 @@ ARG D_OS
 ARG D_ARCH
 ARG D_KERNEL_VER
 ARG OFED_SRC_LOCAL_DIR
-ARG D_ENABLE_DKMS
 
 ENV NVIDIA_NIC_DRIVER_PATH=""
-# Canonical true/false matching install.pl ([ "$D_ENABLE_DKMS" = "true" ]).
-# Reject TRUE/1/yes so Go cannot parse them as enabled against non-DKMS packages.
-RUN case "$D_ENABLE_DKMS" in \
-        true|false) ;; \
-        *) echo "error: D_ENABLE_DKMS must be exactly 'true' or 'false', got '$D_ENABLE_DKMS'" >&2; exit 1 ;; \
-    esac
-ENV NVIDIA_NIC_DRIVER_DKMS_ENABLED=${D_ENABLE_DKMS}
 
 RUN set -x && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" lsb-release && \
-    test -n "${D_KERNEL_VER}" && DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" linux-modules-extra-${D_KERNEL_VER} || true && \
-# Install DKMS and build tools if enabled (needed at runtime for dkms add/build/install)
-    if [ "$D_ENABLE_DKMS" = "true" ]; then \
-        DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" dkms build-essential bison flex libelf-dev pkg-config zstd; \
-    fi
+    test -n "${D_KERNEL_VER}" && DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" linux-modules-extra-${D_KERNEL_VER} || true
 # Cleanup
 RUN set -x && \
     apt-get clean autoclean && \
     rm -rf /var/lib/apt/lists/*
 
-# Install driver packages. When D_ENABLE_DKMS was true, .debs install source and dkms.conf
-# under /usr/src/. Runtime DKMS setup (add/build/install) runs in the Go entrypoint (driver.go).
-COPY --from=driver-builder ${OFED_SRC_LOCAL_DIR}/DEBS/${D_OS}/*/*.deb /root/
+# Install driver packages.
+COPY --from=driver-builder /driver-packages/*.deb /root/
 
 RUN DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" /root/*.deb
 

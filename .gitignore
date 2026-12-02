@@ -1,0 +1,12 @@
+# Extracted MLNX_OFED source trees used as local build input.
+ofed/
+
+# Scratch run logs kept while iterating on a node.
+*.log
+*.txtx
+/*.txt
+*.diff
+*.csv
+ubuntu.build
+
+entrypoint/.golangci-lint-cache/
