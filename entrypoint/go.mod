@@ -33,7 +33,7 @@ require (
 require (
 	github.com/caarlos0/env/v11 v11.4.2
 	github.com/go-logr/zapr v1.3.0
-	github.com/onsi/ginkgo/v2 v2.34.0
+	github.com/onsi/ginkgo/v2 v2.35.0
 	github.com/onsi/gomega v1.44.0
 	golang.org/x/sys v0.49.0 // indirect
 )
