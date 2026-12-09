@@ -1142,7 +1142,7 @@ var _ = Describe("Netconfig", func() {
 			Expect(result).To(BeFalse())
 		})
 
-		It("should return false when no NVIDIA devices are found", func() {
+		It("should return true when no NVIDIA devices are found", func() {
 			// Mock device discovery - return one non-NVIDIA device
 			entries := []os.DirEntry{&mockDirEntry{name: "eth0"}}
 			osMock.On("ReadDir", "/sys/class/net/").Return(entries, nil).Once()
@@ -1152,17 +1152,17 @@ var _ = Describe("Netconfig", func() {
 
 			result, err := nc.DevicesUseNewNamingScheme(ctx)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(result).To(BeFalse())
+			Expect(result).To(BeTrue())
 		})
 
-		It("should return false when no devices are found", func() {
+		It("should return true when no devices are found", func() {
 			// Mock device discovery - return empty list
 			entries := []os.DirEntry{}
 			osMock.On("ReadDir", "/sys/class/net/").Return(entries, nil).Once()
 
 			result, err := nc.DevicesUseNewNamingScheme(ctx)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(result).To(BeFalse())
+			Expect(result).To(BeTrue())
 		})
 
 		It("should handle multiple devices and return true if any uses new naming scheme", func() {
