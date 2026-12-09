@@ -1691,7 +1691,8 @@ func (n *netconfig) setRepresentorAdminState(representorName, state string) erro
 	return nil
 }
 
-// DevicesUseNewNamingScheme returns true if interfaces with the new naming scheme are found.
+// DevicesUseNewNamingScheme returns true if any NVIDIA interface uses the new naming scheme,
+// or if no NVIDIA network interfaces are present yet (e.g. inbox driver does not support the NIC).
 func (n *netconfig) DevicesUseNewNamingScheme(ctx context.Context) (bool, error) {
 	log := logr.FromContextOrDiscard(ctx)
 
@@ -1705,6 +1706,7 @@ func (n *netconfig) DevicesUseNewNamingScheme(ctx context.Context) (bool, error)
 		return false, err
 	}
 
+	foundMellanoxDevice := false
 	// Check each network device
 	for _, entry := range entries {
 		devName := entry.Name()
@@ -1713,6 +1715,7 @@ func (n *netconfig) DevicesUseNewNamingScheme(ctx context.Context) (bool, error)
 		if !n.isMellanoxDeviceByInterface(devName) {
 			continue
 		}
+		foundMellanoxDevice = true
 
 		log.V(1).Info("found NVIDIA device", "device", devName)
 
@@ -1735,6 +1738,11 @@ func (n *netconfig) DevicesUseNewNamingScheme(ctx context.Context) (bool, error)
 			log.Info("device uses new naming scheme", "device", devName, "net_name_path", netNamePath)
 			return true, nil
 		}
+	}
+
+	if !foundMellanoxDevice {
+		log.Info("no NVIDIA network devices found, assuming new naming scheme")
+		return true, nil
 	}
 
 	log.Info("no devices found using new naming scheme")
