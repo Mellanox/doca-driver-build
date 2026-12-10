@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -31,6 +32,7 @@ import (
 	"github.com/Mellanox/doca-driver-build/entrypoint/internal/config"
 	"github.com/Mellanox/doca-driver-build/entrypoint/internal/constants"
 	"github.com/Mellanox/doca-driver-build/entrypoint/internal/utils/cmd"
+	"github.com/Mellanox/doca-driver-build/entrypoint/internal/utils/doca"
 	"github.com/Mellanox/doca-driver-build/entrypoint/internal/utils/host"
 	"github.com/Mellanox/doca-driver-build/entrypoint/internal/wrappers"
 )
@@ -40,14 +42,50 @@ const (
 	kernelTypeRT       = "rt"
 	kernelType64k      = "64k"
 
-	flagDisableKMP = "--disable-kmp"
-	dnfCmd         = "dnf"
-	dnfFlagQuiet   = "-q"
-	dnfFlagYes     = "-y"
+	dnfCmd       = "dnf"
+	dnfFlagQuiet = "-q"
+	dnfFlagYes   = "-y"
 	// Hosts often bind-mount extra repos (Docker CE, CUDA, ...) whose URLs embed
 	// $releasever as a major version. --releasever=9.8 makes those URLs 404 and
 	// dnf aborts before installing the kernel. Skip repos that cannot be reached.
 	dnfFlagSkipUnavailable = "--setopt=skip_if_unavailable=True"
+
+	// docaBuildStagingDir collects the packages a build produced. doca-kernel-support
+	// builds in a mktemp directory of its own choosing, so this fixed location is what
+	// decouples copyBuildArtifacts from that unpredictable path.
+	docaBuildStagingDir = "/tmp/doca-driver-build/packages"
+	// docaStagedSourceArchive is the per-build source archive handed to the tool via
+	// --tarfile. It is assembled per build rather than baked into the image, because which
+	// components belong in it depends on runtime configuration.
+	docaStagedSourceArchive = docaBuildStagingDir + "/driver-source.tgz"
+	// osReleasePath is the container's own os-release, which doca-kernel-support reads to
+	// derive DISTRO. Distinct from /host/etc/os-release, which describes the node.
+	osReleasePath = "/etc/os-release"
+
+	// docaSourceDirPrefix is the top-level directory name doca-kernel-support requires in a
+	// source archive. It reads the version of the sources from that directory name and
+	// refuses anything else, so an archive named after the extracted OFED tree
+	// (MLNX_OFED_SRC-<version>) is rejected.
+	docaSourceDirPrefix = "DOCA_KERNEL_SRC-"
+	// ofedSourceDirPrefix is how the extracted OFED source tree is named on disk.
+	ofedSourceDirPrefix = "MLNX_OFED_SRC-"
+
+	// slesAdditionalModulesEnv is read by container-suseconnect, which provides the
+	// container's SLE repositories. It lists extra SUSE modules to enable on top of the
+	// few it enables by default.
+	slesAdditionalModulesEnv = "ADDITIONAL_MODULES"
+	// slesDefaultAdditionalModules is what doca-kernel-support needs on SLES 15: it installs
+	// kernel-syms pinned to the node's kernel version, and kernel-syms is only provided by
+	// the Development Tools module (SLE_BCI carries only the latest version, which does not
+	// match the pin). The module does not have to be activated on the host.
+	slesDefaultAdditionalModules = "sle-module-development-tools"
+
+	// componentMlnxOfedKernel and componentMlnxOfaKernel name the one component every
+	// build selects, which yields the kernel modules package plus the utils package that
+	// owns openibd. The two packaging families spell it differently: the Debian archive
+	// says mlnx-ofed-kernel, the RPM archive mlnx-ofa_kernel.
+	componentMlnxOfedKernel = "mlnx-ofed-kernel"
+	componentMlnxOfaKernel  = "mlnx-ofa_kernel"
 
 	moduleIBCore   = "ib_core"
 	moduleMlx5Core = "mlx5_core"
@@ -55,6 +93,49 @@ const (
 )
 
 var kernelModuleNamePattern = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_-]*$`)
+
+// docaExcludableComponents are the kernel components doca-kernel-support builds when it
+// finds their sources and which a build may not want, in the order its rebuild_modules
+// functions list them. The tool offers no way to turn a component off, so anything not
+// selected must be excluded from the archive handed to it. fwctl and knem are listed by
+// the tool but absent from the Debian archive, so there they are skipped anyway.
+//
+// The base component is deliberately not here: every build selects it, so it is never
+// excluded. See docaBaseComponent.
+//
+// This must stay complete: a component missing from here is not excluded and therefore
+// gets built, which is how virtiofs and kernel-mft first reached a node as packages that
+// install.pl never produced.
+//
+// deb_rebuild_modules and rpm_rebuild_modules list the same set in the same order, so one
+// list covers both families.
+var docaExcludableComponents = []string{
+	"iser", "isert", "srp", "mlnx-nfsrdma", "mlnx-nvme",
+	"virtiofs", "fwctl", "knem", "xpmem", "kernel-mft",
+}
+
+// docaBaseComponent returns the always-selected kernel component for the OS's packaging
+// family.
+func docaBaseComponent(osType string) string {
+	if osType == constants.OSTypeUbuntu {
+		return componentMlnxOfedKernel
+	}
+	return componentMlnxOfaKernel
+}
+
+// docaSourceExcludeArg builds the tar --exclude that hides a component's sources from
+// doca-kernel-support, matching however that family's build function looks them up:
+// deb_build globs SOURCES/<name>_*.orig.t*, rpm_build globs SRPMS/<name>-[0-9]*.src.rpm.
+//
+// Both patterns are anchored past the component name so that a prefix does not match a
+// longer sibling — "iser" must not hide "isert". The deb pattern relies on the "_" that
+// separates name from version; the RPM one on the tool's own "-[0-9]" digit anchor.
+func docaSourceExcludeArg(osType, component string) string {
+	if osType == constants.OSTypeUbuntu {
+		return fmt.Sprintf("--exclude=*/SOURCES/%s_*", component)
+	}
+	return fmt.Sprintf("--exclude=*/SRPMS/%s-[0-9]*.src.rpm", component)
+}
 
 // New creates a new instance of the driver manager
 func New(containerMode string, cfg config.Config,
@@ -102,14 +183,6 @@ type driverMgr struct {
 func (d *driverMgr) PreStart(ctx context.Context) error {
 	log := logr.FromContextOrDiscard(ctx)
 
-	// When DKMS is enabled, dkms and the OFED package post-install scriptlets invoke
-	// `systemctl`, which is noisy in this non-systemd container. Install a no-op stub on
-	// PATH before the build/install (Build) and load (Load) steps so those calls succeed
-	// quietly. PreStart runs before both, so this covers the whole flow.
-	if d.cfg.UseDKMS {
-		d.installSystemctlStub(ctx)
-	}
-
 	// Update CA certificates at the very beginning
 	if err := d.updateCACertificates(ctx); err != nil {
 		log.V(1).Info("Failed to update CA certificates", "error", err)
@@ -131,9 +204,10 @@ func (d *driverMgr) PreStart(ctx context.Context) error {
 			return err
 		}
 		log.V(1).Info("Drivers source", "path", d.cfg.NvidiaNicDriverPath)
-		if err := d.prepareGCC(ctx); err != nil {
-			return err
-		}
+		// GCC is deliberately not prepared here. It is a build dependency, and Build()
+		// is the only thing that compiles, so it is installed there alongside the other
+		// prerequisites — after the cache check, on the paths where a cache hit
+		// compiles nothing. Doing it here cost ~70s of dnf metadata on every start.
 		if d.cfg.NvidiaNicDriversInventoryPath != "" {
 			info, err := os.Stat(d.cfg.NvidiaNicDriversInventoryPath)
 			if err != nil {
@@ -184,12 +258,24 @@ func (d *driverMgr) Build(ctx context.Context) error {
 
 	// For DTK builds the DTK sidecar handles compilation, so kernel headers are not
 	// needed in this container and package repos may not be reachable from it.
-	// For non-DTK builds, prerequisites must be installed before the cache check
-	// because DKMS still needs kernel headers even when driver packages are cached.
-	if !d.cfg.DtkOcpDriverBuild {
-		log.V(1).Info("About to install prerequisites", "os", osType, "kernel", kernelVersion)
-		if err := d.installPrerequisitesForOS(ctx, osType, kernelVersion); err != nil {
-			return fmt.Errorf("failed to install prerequisites: %w", err)
+	installPrereqs := !d.cfg.DtkOcpDriverBuild
+
+	// Prerequisites exist to compile with, and a cache hit compiles nothing: it installs
+	// packages that were built on an earlier run. They are therefore installed only once the
+	// cache check says a build is needed, which keeps a warm cache usable on a node whose
+	// package repos are unreachable, where installing the kernel headers would otherwise
+	// fail on headers the run never needed.
+	//
+	// This matters more on RHEL than on Ubuntu: installRedHatPrerequisites pulls the
+	// whole kernel, kernel-core, kernel-modules and kernel-devel for the running
+	// kernel, which is ~2 minutes and several hundred MB spent before we even know
+	// whether anything needs building.
+	//
+	// DTK sets installPrereqs=false, so GCC is installed up front there: the DTK build
+	// uses it from this container.
+	if !installPrereqs {
+		if err := d.prepareGCC(ctx); err != nil {
+			return err
 		}
 	}
 
@@ -202,11 +288,27 @@ func (d *driverMgr) Build(ctx context.Context) error {
 	if !shouldBuild {
 		log.Info("Skipping driver build, reusing previously built packages", "kernel", kernelVersion)
 	} else {
+		// OpenShift nodes are RHCOS: there is no package manager to install kernel
+		// prerequisites with, so the only supported build is the DTK sidecar.
+		if osType == constants.OSTypeOpenShift && !d.cfg.DtkOcpDriverBuild {
+			return fmt.Errorf("driver build on OpenShift requires the DTK build (DTK_OCP_DRIVER_BUILD)")
+		}
+
 		// Mark build as incomplete at the start
 		d.driverBuildIncomplete = true
 
+		if installPrereqs {
+			if err := d.prepareGCC(ctx); err != nil {
+				return err
+			}
+			log.V(1).Info("About to install prerequisites", "os", osType, "kernel", kernelVersion)
+			if err := d.installPrerequisitesForOS(ctx, osType, kernelVersion); err != nil {
+				return fmt.Errorf("failed to install prerequisites: %w", err)
+			}
+		}
+
 		// Wipe any stale inventory directory before rebuilding to prevent RPM file
-		// conflicts when build config changes between runs (e.g. USE_DKMS toggled).
+		// conflicts when build config changes between runs (e.g. ENABLE_NFSRDMA toggled).
 		// RemoveAll is a no-op when the path does not exist.
 		if err := d.os.RemoveAll(inventoryPath); err != nil {
 			return fmt.Errorf("failed to clean inventory directory: %w", err)
@@ -214,7 +316,7 @@ func (d *driverMgr) Build(ctx context.Context) error {
 
 		// Check if DTK OCP driver build is enabled
 		if d.cfg.DtkOcpDriverBuild {
-			if err := d.buildDriverDTK(ctx, kernelVersion, inventoryPath); err != nil {
+			if err := d.buildDriverDTK(ctx, kernelVersion, inventoryPath, osType); err != nil {
 				return err
 			}
 		} else {
@@ -224,12 +326,12 @@ func (d *driverMgr) Build(ctx context.Context) error {
 			}
 
 			// Build driver from source
-			if err := d.buildDriverFromSource(ctx, d.cfg.NvidiaNicDriverPath, kernelVersion, osType); err != nil {
+			if err := d.buildDriverWithDocaKernelSupport(ctx, d.cfg.NvidiaNicDriverPath, kernelVersion, osType); err != nil {
 				return fmt.Errorf("failed to build driver from source: %w", err)
 			}
 
 			// Copy build artifacts to inventory
-			if err := d.copyBuildArtifacts(ctx, d.cfg.NvidiaNicDriverPath, inventoryPath, osType); err != nil {
+			if err := d.copyBuildArtifacts(ctx, inventoryPath, osType); err != nil {
 				return fmt.Errorf("failed to copy build artifacts: %w", err)
 			}
 
@@ -289,19 +391,6 @@ func (d *driverMgr) Load(ctx context.Context) (bool, error) {
 	// Add NFS RDMA modules if enabled
 	if d.cfg.EnableNfsRdma {
 		modulesToCheck = append(modulesToCheck, "nvme_rdma", "rpcrdma")
-	}
-
-	// Setup DKMS if enabled. Must run before restartDriver so that
-	// dkms build/install places .ko files in /lib/modules/<kernel>/ before modprobe tries
-	// to load them. Covers both precompiled and sources mode. Idempotent.
-	if d.cfg.UseDKMS {
-		kernelVersion, err := d.host.GetKernelVersion(ctx)
-		if err != nil {
-			return false, fmt.Errorf("failed to get kernel version for DKMS setup: %w", err)
-		}
-		if err := d.setupDKMS(ctx, kernelVersion); err != nil {
-			return false, fmt.Errorf("failed to setup DKMS: %w", err)
-		}
 	}
 
 	// Check if loaded kernel modules match expected versions
@@ -370,21 +459,6 @@ func (d *driverMgr) Unload(ctx context.Context) (bool, error) {
 		// Check if mlnxofedctl exists
 		if _, err := d.os.Stat("/usr/sbin/mlnxofedctl"); err == nil {
 			log.Info("Restoring Mellanox OFED Driver from host...")
-
-			// When USE_DKMS=true the OFED modules were installed by DKMS into
-			// /lib/modules/<kernel>/updates/dkms/, which has higher modprobe priority
-			// than the inbox kernel path.  mlnxofedctl --alt-mods cannot reach the inbox
-			// modules while the DKMS entry is still registered, so we must deregister it
-			// and refresh depmod before invoking the restore.
-			if d.cfg.UseDKMS {
-				kernelVersion, err := d.host.GetKernelVersion(ctx)
-				if err != nil {
-					return false, fmt.Errorf("failed to get kernel version for DKMS teardown: %w", err)
-				}
-				if err := d.dkmsRemove(ctx, kernelVersion); err != nil {
-					return false, fmt.Errorf("failed to remove DKMS module before inbox restore: %w", err)
-				}
-			}
 
 			// Since 26.07 the deb-packaged openib.conf no longer carries the *_LOAD=yes
 			// lines, so openibd falls back to loading only modules that depend on
@@ -944,8 +1018,8 @@ func (d *driverMgr) removeOfedModulesBlacklist(ctx context.Context) error {
 // configuration. If any of these values change between builds, the cached inventory must be
 // discarded so that the driver is rebuilt with the new flags.
 func (d *driverMgr) currentBuildConfigFingerprint() string {
-	return fmt.Sprintf("ENABLE_NFSRDMA=%v\nUSE_DKMS=%v\nAPPEND_DRIVER_BUILD_FLAGS=%s",
-		d.cfg.EnableNfsRdma, d.cfg.UseDKMS, d.cfg.AppendDriverBuildFlags)
+	return fmt.Sprintf("ENABLE_NFSRDMA=%v\nAPPEND_DRIVER_BUILD_FLAGS=%s",
+		d.cfg.EnableNfsRdma, d.cfg.AppendDriverBuildFlags)
 }
 
 // checkDriverInventory checks if driver inventory exists and validates checksums
@@ -1055,7 +1129,7 @@ func (d *driverMgr) installPrerequisitesForOS(ctx context.Context, osType, kerne
 		return d.installUbuntuPrerequisites(ctx, kernelVersion)
 	case constants.OSTypeSLES:
 		return d.installSLESPrerequisites(ctx, kernelVersion)
-	case constants.OSTypeRedHat, constants.OSTypeOpenShift:
+	case constants.OSTypeRedHat:
 		return d.installRedHatPrerequisites(ctx, kernelVersion)
 	default:
 		return fmt.Errorf("unsupported OS type: %s", osType)
@@ -1124,11 +1198,6 @@ func (d *driverMgr) installRedHatPrerequisites(ctx context.Context, kernelVersio
 		return fmt.Errorf("failed to get RedHat version info: %w", err)
 	}
 
-	// Enable OpenShift repositories if running on OpenShift
-	if versionInfo.OpenShiftVersion != "" {
-		d.setupOpenShiftRepositories(ctx, versionInfo)
-	}
-
 	// Enable EUS repositories for supported versions
 	d.setupEUSRepositories(ctx, versionInfo)
 
@@ -1145,140 +1214,405 @@ func (d *driverMgr) installRedHatPrerequisites(ctx context.Context, kernelVersio
 	return nil
 }
 
-// buildDriverFromSource builds the driver from source using install.pl
-func (d *driverMgr) buildDriverFromSource(ctx context.Context, driverPath, kernelVersion, osType string) error {
+// ensureSLESAdditionalModules makes the Development Tools module available to zypper on
+// SLES, unless the user already chose a value for ADDITIONAL_MODULES. doca-kernel-support
+// installs kernel-syms=<kernel version> and fails without it. An explicitly empty value is
+// respected, so it works as an opt-out. A non-empty value that leaves the module out is
+// kept too, with a warning, because the build is then likely to fail. The variable reaches
+// zypper and doca-kernel-support because commands inherit the process environment.
+func ensureSLESAdditionalModules(ctx context.Context, osType string) error {
+	if osType != constants.OSTypeSLES {
+		return nil
+	}
+	log := logr.FromContextOrDiscard(ctx)
+	if value, set := os.LookupEnv(slesAdditionalModulesEnv); set {
+		log.V(1).Info("Using ADDITIONAL_MODULES from the environment", "value", value)
+		if strings.TrimSpace(value) != "" && !slesModulesInclude(value, slesDefaultAdditionalModules) {
+			log.Info("Warning: ADDITIONAL_MODULES does not include "+slesDefaultAdditionalModules+
+				", which provides the kernel-syms package doca-kernel-support installs; "+
+				"the driver build may fail", "value", value)
+		}
+		return nil
+	}
+	log.Info("ADDITIONAL_MODULES is not set, enabling the module that provides kernel-syms",
+		"value", slesDefaultAdditionalModules)
+	if err := os.Setenv(slesAdditionalModulesEnv, slesDefaultAdditionalModules); err != nil {
+		return fmt.Errorf("failed to set %s: %w", slesAdditionalModulesEnv, err)
+	}
+	return nil
+}
+
+// slesModulesInclude reports whether a comma-separated ADDITIONAL_MODULES value names module.
+func slesModulesInclude(value, module string) bool {
+	for _, name := range strings.Split(value, ",") {
+		if strings.TrimSpace(name) == module {
+			return true
+		}
+	}
+	return false
+}
+
+// buildDriverWithDocaKernelSupport builds the kernel modules with NVIDIA's
+// doca-kernel-support, the supported replacement for install.pl from DOCA 3.6.
+//
+// Two things differ from install.pl and shape this function. The tool has no
+// --without-<pkg>: components are excluded by omitting their sources from the archive,
+// which stageDriverArchive assembles per build. And it does not build mlnx-tools at all,
+// so that is built separately afterwards to keep the produced package set unchanged.
+func (d *driverMgr) buildDriverWithDocaKernelSupport(ctx context.Context, driverPath, kernelVersion, osType string) error {
 	log := logr.FromContextOrDiscard(ctx)
 
-	log.V(1).Info("Building driver from source", "path", driverPath, "kernel", kernelVersion, "os", osType)
+	log.V(1).Info("Building driver with doca-kernel-support",
+		"source", driverPath, "kernel", kernelVersion, "os", osType)
 
-	// Set build flags based on OS type
-	buildFlags := d.getBuildFlagsForOS(osType, kernelVersion)
+	d.warnUnsupportedAppendFlags(ctx)
 
-	// Get package suffix based on OS type
-	pkgSuffix := d.getPackageSuffix(osType)
-
-	// Get additional build flags based on environment variables
-	appendFlags := d.getAppendDriverBuildFlags(osType)
-
-	// Construct install.pl command
-	installScript := filepath.Join(driverPath, "install.pl")
-	args := []string{
-		installScript,
-		"--without-depcheck",
-		"--kernel", kernelVersion,
-		"--kernel-only",
-		"--build-only",
-		"--with-mlnx-tools",
-		"--without-knem" + pkgSuffix,
-		"--without-iser" + pkgSuffix,
-		"--without-isert" + pkgSuffix,
-		"--without-srp" + pkgSuffix,
-		"--without-kernel-mft" + pkgSuffix,
-		"--without-mlnx-rdma-rxe" + pkgSuffix,
+	if err := ensureSLESAdditionalModules(ctx, osType); err != nil {
+		return err
 	}
 
-	// Add OS-specific flags
-	args = append(args, buildFlags...)
+	// On RedHat /etc/os-release is not merely cosmetic: the tool's get_distro turns it into
+	// DISTRO, which selects the KMP dist tag, gates --with-gds, and decides component
+	// availability via is_rpm_built. install.pl was told the answer explicitly with
+	// --distro; the tool has no such flag, so the file is what has to be corrected.
+	//
+	// SLES is excluded because its version metadata does not come from
+	// GetRedHatVersionInfo. It is left as the image reports it: there the distro only
+	// feeds the .sles15spN dist tag on the package names, while whether KMP packages are
+	// built depends on the kernel name alone (default-flavor kernels only).
+	if osType == constants.OSTypeRedHat {
+		restore, err := d.alignOsReleaseWithHost(ctx, kernelVersion)
+		if err != nil {
+			return err
+		}
+		defer restore()
+	}
 
-	distroFlags, err := d.getDistroFlagsForOS(ctx, osType)
+	if err := d.os.RemoveAll(docaBuildStagingDir); err != nil {
+		return fmt.Errorf("failed to clean build staging directory: %w", err)
+	}
+	if err := d.os.MkdirAll(docaBuildStagingDir, 0o755); err != nil {
+		return fmt.Errorf("failed to create build staging directory: %w", err)
+	}
+
+	archive, err := d.stageDriverArchive(ctx, driverPath, osType, docaStagedSourceArchive)
 	if err != nil {
 		return err
 	}
-	args = append(args, distroFlags...)
 
-	// Exclude xpmem for all OSes; when DKMS is enabled, explicitly exclude xpmem-dkms
-	args = append(args, "--without-xpmem", "--without-xpmem-modules")
-	if d.cfg.UseDKMS {
-		args = append(args, "--without-xpmem-dkms")
+	// --dirty preserves packages/<kver>/<component>/. Without it the tool deletes the loose
+	// packages and leaves only the doca-kernel-repo wrapper, which would then have to be
+	// unpacked again before installDriver could use it.
+	args := make([]string, 0, 6)
+	args = append(args, "--verbose", "--dirty")
+	args = append(args, docaKernelTargetArgs(osType, kernelVersion)...)
+	args = append(args, "--tarfile", archive)
+	stdout, stderr, err := d.cmd.RunCommand(ctx, doca.KernelSupportBin, args...)
+	//nolint:errcheck // best-effort cleanup of a temporary archive
+	defer d.os.RemoveAll(archive)
+
+	// Parse the working directory before checking err: it is chosen by mktemp and only
+	// reported on stdout, and a failed run still leaves logs worth removing.
+	topDir := doca.ParseTopDir(stdout)
+	if topDir != "" {
+		defer func() {
+			if rmErr := d.os.RemoveAll(topDir); rmErr != nil {
+				log.V(1).Info("Failed to clean doca-kernel-support work directory",
+					"path", topDir, "error", rmErr)
+			}
+		}()
 	}
 
-	// Add additional flags based on environment variables
-	args = append(args, appendFlags...)
-
-	// Execute the build
-	_, _, err = d.cmd.RunCommand(ctx, args[0], args[1:]...)
 	if err != nil {
-		return fmt.Errorf("failed to build driver from source: %w", err)
+		// The work directory, and the build logs in it, are removed on return, so what the
+		// tool printed is the only record of why it failed. Log it at the default level.
+		log.Info("doca-kernel-support failed, last lines of its output",
+			"stdout", doca.Tail(stdout, docaFailureLogLines), "stderr", doca.Tail(stderr, docaFailureLogLines))
+		return fmt.Errorf("doca-kernel-support failed to build driver: %w", err)
+	}
+	if topDir == "" {
+		return fmt.Errorf("could not determine doca-kernel-support work directory from its output")
+	}
+
+	harvest := doca.HarvestScript(
+		doca.PackagesDir(topDir, kernelVersion), docaPackageFormat(osType), docaBuildStagingDir)
+
+	if _, _, err := d.cmd.RunCommand(ctx, "sh", "-c", harvest); err != nil {
+		return fmt.Errorf("failed to collect packages built by doca-kernel-support: %w", err)
+	}
+
+	if err := d.buildMlnxTools(ctx, driverPath, osType, docaBuildStagingDir); err != nil {
+		return fmt.Errorf("failed to build mlnx-tools: %w", err)
 	}
 
 	log.Info("Driver build completed successfully")
 	return nil
 }
 
-// getBuildFlagsForOS returns OS-specific build flags
-func (d *driverMgr) getBuildFlagsForOS(osType, kernelVersion string) []string {
-	switch osType {
-	case constants.OSTypeUbuntu:
-		flags := []string{flagDisableKMP}
-		// Conditionally add --without-dkms based on config
-		// If UseDKMS is true, we want install.pl to create DKMS packages
-		if !d.cfg.UseDKMS {
-			flags = append(flags, "--without-dkms")
+// stageDriverArchive assembles the source archive for this build at archivePath and
+// returns it.
+//
+// doca-kernel-support takes an archive (--tarfile), not an extracted tree, and has no
+// --without-<pkg>: it builds every component it finds sources for and merely skips the
+// ones it does not. Component selection therefore means handing it an archive that
+// contains only what this build wants, which is why the archive is assembled here rather
+// than baked into the image — ENABLE_NFSRDMA is a runtime setting and may differ between
+// restarts of the same image.
+//
+// The destination is a parameter because DTK builds elsewhere: the archive has to land on
+// the shared volume for the sidecar, but the component selection it encodes is only known
+// here, in the container that holds the configuration.
+func (d *driverMgr) stageDriverArchive(ctx context.Context, driverPath, osType, archivePath string,
+) (string, error) {
+	log := logr.FromContextOrDiscard(ctx)
+
+	selected := d.selectedDriverComponents(osType)
+	log.V(1).Info("Assembling driver source archive", "components", selected, "os", osType)
+
+	excludes := make([]string, 0, len(docaExcludableComponents))
+	for _, component := range docaExcludableComponents {
+		if !slices.Contains(selected, component) {
+			excludes = append(excludes, docaSourceExcludeArg(osType, component))
 		}
-		return flags
-	case constants.OSTypeSLES:
-		flags := []string{
-			flagDisableKMP,
+	}
+
+	// --exclude is positional in tar: it only affects operands that follow it, so the
+	// excludes have to precede -C and the directory being archived.
+	args := make([]string, 0, 6+len(excludes))
+	args = append(args, "czf", archivePath)
+	args = append(args, excludes...)
+	args = append(args, docaSourceTransformArg(driverPath))
+	args = append(args, "-C", filepath.Dir(driverPath), filepath.Base(driverPath))
+
+	if _, _, err := d.cmd.RunCommand(ctx, "tar", args...); err != nil {
+		return "", fmt.Errorf("failed to assemble driver source archive: %w", err)
+	}
+
+	return archivePath, nil
+}
+
+// docaSourceTransformArg returns the tar --transform expression that renames the top-level
+// directory of the driver sources to the DOCA_KERNEL_SRC-<version> form doca-kernel-support
+// insists on.
+//
+// The tool derives its notion of the DOCA version purely from that directory name. The
+// version only labels the doca-kernel-repo wrapper package, which is discarded in favor of
+// the loose packages (the tool is run with --dirty), so the version of the extracted tree,
+// the part of its name after MLNX_OFED_SRC-, is good enough and needs no inspection of the
+// source packages.
+func docaSourceTransformArg(driverPath string) string {
+	base := filepath.Base(driverPath)
+	version := strings.TrimPrefix(base, ofedSourceDirPrefix)
+	return fmt.Sprintf("--transform=s,^%s,%s%s,", regexp.QuoteMeta(base), docaSourceDirPrefix, version)
+}
+
+// selectedDriverComponents returns the kernel components doca-kernel-support should build.
+// This mirrors the exclusions the install.pl invocation used to pass: iser, isert, srp,
+// knem, kernel-mft, mlnx-rdma-rxe and xpmem were always excluded, while mlnx-nfsrdma and
+// mlnx-nvme followed ENABLE_NFSRDMA.
+//
+// mlnx-tools is absent on purpose: doca-kernel-support cannot build it, so buildMlnxTools
+// handles it separately.
+func (d *driverMgr) selectedDriverComponents(osType string) []string {
+	components := []string{docaBaseComponent(osType)}
+	if d.cfg.EnableNfsRdma {
+		components = append(components, "mlnx-nfsrdma", "mlnx-nvme")
+	}
+	return components
+}
+
+// buildMlnxTools builds the mlnx-tools package, which doca-kernel-support does not know
+// about even though install.pl produced it (it was requested with --with-mlnx-tools). It
+// is userspace-only, so building it straight from the source in the archive is enough; no
+// kernel version is involved, which is why the result is identical on every kernel.
+//
+// It matters more than its size suggests: mlnxofedctl ships here, and the
+// restore-on-termination path runs it.
+//
+// destDir receives the finished package. Being userspace-only is what lets the DTK path
+// build it in the driver container and send it straight to the inventory, rather than in
+// the sidecar alongside the kernel modules.
+func (d *driverMgr) buildMlnxTools(ctx context.Context, driverPath, osType, destDir string) error {
+	log := logr.FromContextOrDiscard(ctx)
+
+	buildDir := filepath.Join(docaBuildStagingDir, ".mlnx-tools-build")
+	if err := d.os.MkdirAll(buildDir, 0o755); err != nil {
+		return fmt.Errorf("failed to create mlnx-tools build directory: %w", err)
+	}
+	defer func() {
+		if err := d.os.RemoveAll(buildDir); err != nil {
+			log.V(1).Info("Failed to clean mlnx-tools build directory", "error", err)
 		}
-		// Conditionally add --without-dkms based on config (must come before --kernel-sources)
-		if !d.cfg.UseDKMS {
-			flags = append(flags, "--without-dkms")
-		}
-		flags = append(flags,
-			"--kernel-sources", "/lib/modules/"+kernelVersion+"/build",
-		)
-		return flags
-	case constants.OSTypeRedHat:
-		flags := []string{flagDisableKMP}
-		// Conditionally add --without-dkms based on config
-		if !d.cfg.UseDKMS {
-			flags = append(flags, "--without-dkms")
-		}
-		return flags
-	default:
-		return []string{}
+	}()
+
+	format := docaPackageFormat(osType)
+	var script string
+	if osType == constants.OSTypeUbuntu {
+		// The source tarball unpacks to mlnx-tools-<version>/ carrying its own debian/
+		// dir. dpkg-buildpackage writes the .deb to the parent, i.e. buildDir.
+		script = fmt.Sprintf(`set -e
+src=$(ls %[1]s/SOURCES/mlnx-tools_*.orig.t* 2>/dev/null | head -1)
+[ -n "$src" ] || { echo "no mlnx-tools source in %[1]s/SOURCES" >&2; exit 1; }
+tar xf "$src" -C %[2]s
+cd %[2]s/mlnx-tools-*
+dpkg-buildpackage -us -uc -b
+`, driverPath, buildDir)
+	} else {
+		// --rebuild on the source RPM: no kernel defines needed, and _rpmdir puts the
+		// binary package flat in buildDir rather than under an arch subdirectory.
+		script = fmt.Sprintf(`set -e
+srpm=$(ls %[1]s/SRPMS/mlnx-tools-[0-9]*.src.rpm 2>/dev/null | head -1)
+[ -n "$srpm" ] || { echo "no mlnx-tools source in %[1]s/SRPMS" >&2; exit 1; }
+rpmbuild --rebuild --define "_topdir %[2]s" --define "_rpmdir %[2]s" \
+    --define "_build_name_fmt %%%%{NAME}-%%%%{VERSION}-%%%%{RELEASE}.%%%%{ARCH}.rpm" "$srpm"
+`, driverPath, buildDir)
+	}
+
+	if _, _, err := d.cmd.RunCommand(ctx, "sh", "-c", script); err != nil {
+		return fmt.Errorf("failed to build mlnx-tools: %w", err)
+	}
+
+	// Move the results up out of the scratch directory before it is removed. Source
+	// packages are filtered out: only binaries belong in the inventory.
+	if _, _, err := d.cmd.RunCommand(ctx, "sh", "-c",
+		fmt.Sprintf("mv %s/mlnx-tools*.%s %s/", buildDir, format, destDir)); err != nil {
+		return fmt.Errorf("failed to collect mlnx-tools package: %w", err)
+	}
+
+	log.V(1).Info("mlnx-tools built successfully")
+	return nil
+}
+
+// warnUnsupportedAppendFlags reports user-supplied build flags that cannot be honored.
+//
+// APPEND_DRIVER_BUILD_FLAGS is a public knob whose accepted values are install.pl flags,
+// a vocabulary doca-kernel-support does not share. Passing them through would make it
+// reject the whole invocation, so they are dropped — but named individually in the log,
+// because a stale override that silently changes nothing is worse than one that complains.
+//
+// ENABLE_NFSRDMA is deliberately not reported here: it is still honored, by way of
+// selectedDriverComponents.
+func (d *driverMgr) warnUnsupportedAppendFlags(ctx context.Context) {
+	log := logr.FromContextOrDiscard(ctx)
+
+	for _, flag := range strings.Fields(d.cfg.AppendDriverBuildFlags) {
+		log.Info("Ignoring APPEND_DRIVER_BUILD_FLAGS entry: it is install.pl syntax, which "+
+			"doca-kernel-support does not accept. Component selection is driven by "+
+			"ENABLE_NFSRDMA instead.", "flag", flag)
 	}
 }
 
-// getDistroFlagsForOS returns explicit install.pl distro flags when runtime
-// auto-detection is known to be less reliable than host OS metadata.
-func (d *driverMgr) getDistroFlagsForOS(ctx context.Context, osType string) ([]string, error) {
-	if osType != constants.OSTypeRedHat {
-		return []string{}, nil
+// docaFailureLogLines is how much of a failed doca-kernel-support run is logged.
+const docaFailureLogLines = 60
+
+const (
+	packageFormatDeb = "deb"
+	packageFormatRPM = "rpm"
+)
+
+// docaPackageFormat returns the package extension doca-kernel-support produces, which is
+// also the $FORMAT it globs its own output with.
+func docaPackageFormat(osType string) string {
+	if osType == constants.OSTypeUbuntu {
+		return packageFormatDeb
 	}
+	return packageFormatRPM
+}
+
+// docaKernelTargetArgs selects how the target kernel is named to doca-kernel-support.
+//
+// -k/--kernel is enough on Debian and SLES, where the headers package (linux-headers,
+// kernel-default-devel) owns /lib/modules/<ver>/build. On EL that symlink belongs to the
+// kernel package itself, which a build container never installs, while kernel-devel
+// provides only /usr/src/kernels/<ver>
+// — so -k fails there with "Could not determine kernel version from source directory" and
+// the source directory has to be named instead.
+//
+// The short -s is deliberate: the tool's getopt spec declares "kernel-source" without a
+// trailing colon, so the long form is parsed as taking no argument and would swallow the
+// following option as its value.
+func docaKernelTargetArgs(osType, kernelVersion string) []string {
+	if osType == constants.OSTypeUbuntu || osType == constants.OSTypeSLES {
+		return []string{"--kernel", kernelVersion}
+	}
+	return []string{"-s", filepath.Join("/usr/src/kernels", kernelVersion)}
+}
+
+// alignOsReleaseWithHost rewrites the container's /etc/os-release ID and VERSION_ID to the
+// host's, and returns a function that puts the original back.
+//
+// This preserves what install.pl was told explicitly via --distro rhel<version>: the host
+// is the authority on the target distro, not the image. The two genuinely can disagree —
+// a rhel9.6 image is buildable and runnable on a 9.8 node — and doca-kernel-support reads
+// only /etc/os-release, in a subshell, with no flag or environment override.
+//
+// ID is deliberately left as the image found it. Every base image on this path is
+// RHEL-derived and already reports "rhel", which is what the tool's distro matching wants;
+// the host's own ID may be "rhcos", which matches nothing.
+func (d *driverMgr) alignOsReleaseWithHost(ctx context.Context, kernelVersion string) (func(), error) {
+	log := logr.FromContextOrDiscard(ctx)
 
 	versionInfo, err := d.host.GetRedHatVersionInfo(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get RedHat version info for driver build: %w", err)
+		return nil, fmt.Errorf("failed to get host version info for driver build: %w", err)
+	}
+	version := redHatDistroVersion(versionInfo, kernelVersion)
+	if version == "" {
+		return nil, fmt.Errorf("could not determine host distro version for driver build")
 	}
 
-	return []string{"--distro", "rhel" + versionInfo.FullVersion}, nil
+	original, err := d.os.ReadFile(osReleasePath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read %s: %w", osReleasePath, err)
+	}
+
+	updated := setOsReleaseKey(string(original), "VERSION_ID", version)
+	if err := d.os.WriteFile(osReleasePath, []byte(updated), 0o644); err != nil {
+		return nil, fmt.Errorf("failed to write %s: %w", osReleasePath, err)
+	}
+	log.V(1).Info("Aligned os-release with host for the build", "version", version)
+
+	return func() {
+		if err := d.os.WriteFile(osReleasePath, original, 0o644); err != nil {
+			log.Error(err, "Failed to restore os-release after build", "path", osReleasePath)
+		}
+	}, nil
 }
 
-// copyBuildArtifacts copies build artifacts to inventory directory
-func (d *driverMgr) copyBuildArtifacts(ctx context.Context, driverPath, inventoryPath, osType string) error {
+// setOsReleaseKey replaces a key's value in os-release content, appending the key if it is
+// not already present. Values are emitted quoted, which the format allows everywhere.
+func setOsReleaseKey(content, key, value string) string {
+	line := fmt.Sprintf("%s=%q", key, value)
+	pattern := regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(key) + `=.*$`)
+	if pattern.MatchString(content) {
+		return pattern.ReplaceAllLiteralString(content, line)
+	}
+	if content != "" && !strings.HasSuffix(content, "\n") {
+		content += "\n"
+	}
+	return content + line + "\n"
+}
+
+// copyBuildArtifacts copies the packages doca-kernel-support built to the inventory directory.
+//
+// The tool does not write into the source tree, so the build step stages its output at a
+// fixed path instead (docaBuildStagingDir).
+func (d *driverMgr) copyBuildArtifacts(ctx context.Context, inventoryPath, osType string) error {
 	log := logr.FromContextOrDiscard(ctx)
 
-	log.V(1).Info("Copying build artifacts", "from", driverPath, "to", inventoryPath)
+	log.V(1).Info("Copying build artifacts", "from", docaBuildStagingDir, "to", inventoryPath)
 
-	// Determine source and destination paths based on OS type
-	var sourcePath string
 	var packageType string
-
-	// Get architecture for path construction
-	arch := d.getArchitecture(ctx)
-	log.V(1).Info("Using architecture for path construction", "arch", arch)
-
 	switch osType {
 	case constants.OSTypeUbuntu:
-		sourcePath = filepath.Join(driverPath, "DEBS", "ubuntu*", arch, "*.deb")
-		packageType = "deb"
-	case constants.OSTypeSLES, constants.OSTypeRedHat, constants.OSTypeOpenShift:
-		sourcePath = filepath.Join(driverPath, "RPMS", "*", arch, "*.rpm")
-		packageType = "rpm"
+		packageType = packageFormatDeb
+	case constants.OSTypeSLES, constants.OSTypeRedHat:
+		packageType = packageFormatRPM
 	default:
 		return fmt.Errorf("unsupported OS type for artifact copying: %s", osType)
 	}
+
+	sourcePath := filepath.Join(docaBuildStagingDir, "*."+packageType)
 
 	log.V(1).Info("Constructed source path", "sourcePath", sourcePath, "packageType", packageType)
 
@@ -1286,30 +1620,13 @@ func (d *driverMgr) copyBuildArtifacts(ctx context.Context, driverPath, inventor
 	cpCmd := fmt.Sprintf("cp %s %s/", sourcePath, inventoryPath)
 	log.V(1).Info("Executing copy command", "command", cpCmd)
 
-	// Debug: List source directory to see what files exist
-	lsCmd := fmt.Sprintf("ls -la %s", filepath.Dir(sourcePath))
-	log.V(1).Info("Listing source directory", "command", lsCmd)
-	_, _, lsErr := d.cmd.RunCommand(ctx, "sh", "-c", lsCmd)
-	if lsErr != nil {
-		log.V(1).Info("Failed to list source directory", "error", lsErr)
-	}
-
-	// Debug: Try to find files matching the pattern
-	findCmd := fmt.Sprintf("find %s -name '*.deb' 2>/dev/null || echo 'No .deb files found'", filepath.Join(driverPath, "DEBS"))
-	log.V(1).Info("Searching for .deb files", "command", findCmd)
-	_, findOutput, findErr := d.cmd.RunCommand(ctx, "sh", "-c", findCmd)
-	if findErr != nil {
-		log.V(1).Info("Failed to search for .deb files", "error", findErr)
+	// Record what is actually there before copying: a wildcard that matches nothing makes
+	// cp fail with a message that names the pattern rather than the directory contents.
+	if listing, _, err := d.cmd.RunCommand(ctx, "sh", "-c",
+		fmt.Sprintf("ls -la %s", filepath.Dir(sourcePath))); err != nil {
+		log.V(1).Info("Failed to list build output directory", "error", err)
 	} else {
-		log.V(1).Info("Found .deb files", "output", findOutput)
-	}
-
-	// Debug: Check if destination directory exists
-	destExistsCmd := fmt.Sprintf("ls -la %s", inventoryPath)
-	log.V(1).Info("Checking destination directory", "command", destExistsCmd)
-	_, _, destErr := d.cmd.RunCommand(ctx, "sh", "-c", destExistsCmd)
-	if destErr != nil {
-		log.V(1).Info("Destination directory check failed", "error", destErr)
+		log.V(1).Info("Build output directory contents", "listing", listing)
 	}
 
 	_, _, err := d.cmd.RunCommand(ctx, "sh", "-c", cpCmd)
@@ -1643,62 +1960,6 @@ func (d *driverMgr) ubuntuSyncNetworkConfigurationTools(ctx context.Context) err
 
 	log.V(1).Info("Ubuntu network configuration tools sync completed")
 	return nil
-}
-
-// getPackageSuffix returns the package suffix based on OS type and build mode.
-// Ubuntu's install.pl uses distinct package names for DKMS and non-DKMS builds,
-// so exclusion flags must target the package variant selected by USE_DKMS.
-func (d *driverMgr) getPackageSuffix(osType string) string {
-	switch osType {
-	case constants.OSTypeUbuntu:
-		if d.cfg.UseDKMS {
-			return "-dkms"
-		}
-		return "-modules"
-	case constants.OSTypeSLES, constants.OSTypeRedHat, constants.OSTypeOpenShift:
-		return ""
-	default:
-		return ""
-	}
-}
-
-// getAppendDriverBuildFlags returns additional build flags based on configuration
-func (d *driverMgr) getAppendDriverBuildFlags(osType string) []string {
-	// If ENABLE_NFSRDMA is false, add additional flags
-	if !d.cfg.EnableNfsRdma {
-		pkgSuffix := d.getPackageSuffix(osType)
-		return []string{
-			"--without-mlnx-nfsrdma" + pkgSuffix,
-			"--without-mlnx-nvme" + pkgSuffix,
-		}
-	}
-
-	return []string{}
-}
-
-// setupOpenShiftRepositories configures OpenShift-specific repositories
-func (d *driverMgr) setupOpenShiftRepositories(ctx context.Context, versionInfo *host.RedhatVersionInfo) {
-	log := logr.FromContextOrDiscard(ctx)
-	arch := d.getArchitecture(ctx)
-
-	log.V(1).Info("Setting up OpenShift repositories",
-		"version", versionInfo.OpenShiftVersion,
-		"major", versionInfo.MajorVersion,
-		"arch", arch)
-
-	// Enable RHOCP repository
-	repoName := fmt.Sprintf("rhocp-%s-for-rhel-%d-%s-rpms", versionInfo.OpenShiftVersion, versionInfo.MajorVersion, arch)
-	_, _, err := d.cmd.RunCommand(ctx, dnfCmd, "config-manager", "--set-enabled", repoName)
-	if err != nil {
-		log.V(1).Info("Failed to enable RHOCP repository, continuing", "repo", repoName, "error", err)
-	}
-
-	// Test if makecache works
-	_, _, err = d.cmd.RunCommand(ctx, dnfCmd, "makecache", "--releasever="+versionInfo.FullVersion)
-	if err != nil {
-		log.V(1).Info("Makecache failed, disabling RHOCP repository", "error", err)
-		_, _, _ = d.cmd.RunCommand(ctx, dnfCmd, "config-manager", "--set-disabled", repoName)
-	}
 }
 
 // setupEUSRepositories configures EUS (Extended Update Support) repositories for supported versions
@@ -2516,349 +2777,4 @@ func (d *driverMgr) enableFIPSIfRequired(ctx context.Context) error {
 
 	log.Info("FIPS mode enabled successfully")
 	return nil
-}
-
-// installSystemctlStub shadows `systemctl` with a no-op stub placed earlier on PATH.
-// dkms and the OFED package post-install scriptlets call `systemctl`, which fails noisily
-// in this container because there is no systemd as PID 1 / no system D-Bus ("System has
-// not been booted with systemd...", "Failed to connect to system scope bus..."). Those
-// calls are non-essential here, so the stub only removes cosmetic log noise without
-// changing behavior. Child processes spawned via cmd inherit this process's environment,
-// so updating PATH here propagates to dkms and the package scriptlets. Failure to create
-// the stub is non-fatal; we simply keep the systemd warnings in the logs.
-func (d *driverMgr) installSystemctlStub(ctx context.Context) {
-	log := logr.FromContextOrDiscard(ctx)
-
-	const stubDir = "/usr/local/bin"
-	const stubPath = stubDir + "/systemctl"
-
-	if err := d.os.MkdirAll(stubDir, 0o755); err != nil {
-		log.V(1).Info("failed to create dir for systemctl stub, continuing with systemd warnings in logs",
-			"dir", stubDir, "error", err)
-		return
-	}
-	if err := d.os.WriteFile(stubPath, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-		log.V(1).Info("failed to create systemctl stub, continuing with systemd warnings in logs",
-			"path", stubPath, "error", err)
-		return
-	}
-
-	// Ensure the stub takes precedence over the real systemctl (usually /usr/bin/systemctl).
-	path := os.Getenv("PATH")
-	if !strings.Contains(":"+path+":", ":"+stubDir+":") {
-		if err := os.Setenv("PATH", stubDir+":"+path); err != nil {
-			log.V(1).Info("failed to prepend systemctl stub dir to PATH", "error", err)
-			return
-		}
-	}
-
-	log.V(1).Info("installed no-op systemctl stub", "path", stubPath)
-}
-
-// setupDKMS handles DKMS registration, build, and install for the current kernel
-func (d *driverMgr) setupDKMS(ctx context.Context, kernelVersion string) error {
-	log := logr.FromContextOrDiscard(ctx)
-	log.Info("Setting up DKMS for kernel", "kernel", kernelVersion)
-
-	// Step 1: Discover module name and version from /usr/src/
-	moduleName, moduleVersion, err := d.discoverDKMSModule(ctx)
-	if err != nil {
-		return fmt.Errorf("failed to discover DKMS module: %w", err)
-	}
-
-	log.Info("Discovered DKMS module", "name", moduleName, "version", moduleVersion)
-
-	// Step 2: Check if already installed for this kernel
-	installed, err := d.dkmsStatus(ctx, moduleName, moduleVersion, kernelVersion)
-	if err != nil {
-		return fmt.Errorf("failed to check DKMS status: %w", err)
-	}
-
-	if installed {
-		log.Info("DKMS module already installed for kernel", "kernel", kernelVersion)
-		return nil
-	}
-
-	// Step 3: Add module to DKMS
-	if err := d.dkmsAdd(ctx, moduleName, moduleVersion); err != nil {
-		return fmt.Errorf("failed to add DKMS module: %w", err)
-	}
-
-	// Step 4: In the DTK/OCP path the DTK sidecar compiled the driver using its
-	// kernel headers and produced pre-compiled kmod binary packages that installDriver
-	// already placed at the correct /lib/modules/<kernel>/ path.  The main driver
-	// container does NOT have kernel headers, so dkms build would fail.  Skip
-	// dkms build and dkms install: the modules are already in place via the kmod RPMs.
-	if d.cfg.DtkOcpDriverBuild {
-		log.Info("DTK build path: skipping dkms build/install (kmod packages already placed modules)",
-			"module", moduleName, "version", moduleVersion, "kernel", kernelVersion)
-		return nil
-	}
-
-	// Step 5: Build module for current kernel
-	if err := d.dkmsBuild(ctx, moduleName, moduleVersion, kernelVersion); err != nil {
-		return fmt.Errorf("failed to build DKMS module: %w", err)
-	}
-
-	// Step 6: Install module
-	if err := d.dkmsInstall(ctx, moduleName, moduleVersion, kernelVersion); err != nil {
-		return fmt.Errorf("failed to install DKMS module: %w", err)
-	}
-
-	log.Info("DKMS setup completed successfully", "module", moduleName, "version", moduleVersion, "kernel", kernelVersion)
-	return nil
-}
-
-// discoverDKMSModule finds the DKMS module name and version by scanning /usr/src/ for
-// directories containing dkms.conf. Prioritizes mlnx-ofa_kernel-* directories since that
-// is the primary NIC driver DKMS module, then falls back to any other directory with dkms.conf.
-// Returns the module name, module version, and an error if no valid DKMS module is found.
-func (d *driverMgr) discoverDKMSModule(ctx context.Context) (string, string, error) {
-	return d.discoverDKMSModuleIn(ctx, "/usr/src/")
-}
-
-// discoverDKMSModuleIn is the testable implementation of discoverDKMSModule that accepts a
-// configurable base directory instead of the hardcoded /usr/src.
-func (d *driverMgr) discoverDKMSModuleIn(ctx context.Context, srcBaseDir string) (string, string, error) {
-	log := logr.FromContextOrDiscard(ctx)
-
-	entries, err := d.os.ReadDir(srcBaseDir)
-	if err != nil {
-		return "", "", fmt.Errorf("failed to read %s: %w", srcBaseDir, err)
-	}
-
-	// Two-pass scan: first mlnx-ofa_kernel-* directories, then everything else
-	for pass := range 2 {
-		for _, entry := range entries {
-			entryPath := filepath.Join(srcBaseDir, entry.Name())
-
-			// entry.IsDir() returns false for symlinks even when pointing at a directory;
-			// use Stat (which follows symlinks) to correctly identify directory entries.
-			isDir := entry.IsDir()
-			if !isDir {
-				if fi, statErr := d.os.Stat(entryPath); statErr == nil {
-					isDir = fi.IsDir()
-				}
-			}
-			if !isDir {
-				continue
-			}
-
-			dirName := entry.Name()
-			isMlnxOfa := strings.HasPrefix(dirName, "mlnx-ofa_kernel-")
-
-			if (pass == 0 && !isMlnxOfa) || (pass == 1 && isMlnxOfa) {
-				continue
-			}
-
-			// Check both the top-level dir and a nested source/ subdirectory.
-			// Newer OFED packages (e.g. mlnx-ofa_kernel-source in OFED 26.04) place
-			// dkms.conf under <dir>/source/ rather than directly under <dir>. The
-			// mlnx-ofa_kernel-<ver> directory may also be a symlink pointing at the
-			// ofa_kernel-<ver>/source directory, which os.ReadDir reports as a non-dir
-			// entry (IsDir() == false for symlinks), hence the Stat() follow above.
-			candidatePaths := []string{
-				filepath.Join(entryPath, "dkms.conf"),
-				filepath.Join(entryPath, "source", "dkms.conf"),
-			}
-
-			for _, dkmsConfPath := range candidatePaths {
-				if _, err := d.os.Stat(dkmsConfPath); err == nil {
-					moduleName, moduleVersion, err := d.parseDKMSConf(dkmsConfPath)
-					if err != nil {
-						log.V(1).Info("Failed to parse dkms.conf", "path", dkmsConfPath, "error", err)
-						continue
-					}
-
-					log.V(1).Info("Found DKMS module", "dir", dirName, "name", moduleName, "version", moduleVersion)
-					return moduleName, moduleVersion, nil
-				}
-			}
-		}
-	}
-
-	return "", "", fmt.Errorf(
-		"no DKMS module found in %s. This may indicate that install.pl did not create DKMS-enabled packages. "+
-			"Verify that install.pl was run without --without-dkms flag and that the packages were installed correctly",
-		srcBaseDir)
-}
-
-// parseDKMSConf reads the dkms.conf at dkmsConfPath and extracts PACKAGE_NAME and PACKAGE_VERSION.
-// Returns the module name, module version, and an error if the file cannot be read or the fields are missing.
-func (d *driverMgr) parseDKMSConf(dkmsConfPath string) (string, string, error) {
-	content, err := d.os.ReadFile(dkmsConfPath)
-	if err != nil {
-		return "", "", fmt.Errorf("failed to read dkms.conf: %w", err)
-	}
-
-	var moduleName, moduleVersion string
-
-	// Parse PACKAGE_NAME="..." and PACKAGE_VERSION="..."
-	lines := strings.Split(string(content), "\n")
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "PACKAGE_NAME=") {
-			moduleName = strings.Trim(strings.TrimPrefix(line, "PACKAGE_NAME="), `"`)
-		} else if strings.HasPrefix(line, "PACKAGE_VERSION=") {
-			moduleVersion = strings.Trim(strings.TrimPrefix(line, "PACKAGE_VERSION="), `"`)
-		}
-	}
-
-	if moduleName == "" || moduleVersion == "" {
-		return "", "", fmt.Errorf("failed to extract PACKAGE_NAME or PACKAGE_VERSION from dkms.conf")
-	}
-
-	return moduleName, moduleVersion, nil
-}
-
-// dkmsAdd registers the module with DKMS
-func (d *driverMgr) dkmsAdd(ctx context.Context, moduleName, moduleVersion string) error {
-	log := logr.FromContextOrDiscard(ctx)
-	log.V(1).Info("Adding DKMS module", "name", moduleName, "version", moduleVersion)
-
-	// Check if already added
-	stdout, _, err := d.cmd.RunCommand(ctx, "dkms", "status", moduleName, moduleVersion)
-	if err == nil && strings.Contains(stdout, moduleName+"/"+moduleVersion) {
-		log.V(1).Info("DKMS module already added", "name", moduleName, "version", moduleVersion)
-		return nil
-	}
-
-	// Add module to DKMS
-	_, stderr, err := d.cmd.RunCommand(ctx, "dkms", "add", "-m", moduleName, "-v", moduleVersion)
-	if err != nil {
-		return fmt.Errorf("failed to add DKMS module: %w, stderr: %s", err, stderr)
-	}
-
-	log.Info("DKMS module added successfully", "name", moduleName, "version", moduleVersion)
-	return nil
-}
-
-// dkmsBuild builds the module for the specified kernel
-func (d *driverMgr) dkmsBuild(ctx context.Context, moduleName, moduleVersion, kernelVersion string) error {
-	log := logr.FromContextOrDiscard(ctx)
-	log.V(1).Info("Building DKMS module", "name", moduleName, "version", moduleVersion, "kernel", kernelVersion)
-
-	// Check if already built. DKMS stores compiled modules under
-	// buildPath/<arch>/module/*.ko, never directly under buildPath.
-	buildPath := filepath.Join("/var/lib/dkms", moduleName, moduleVersion, kernelVersion)
-	if _, err := d.os.Stat(buildPath); err == nil {
-		archEntries, _ := d.os.ReadDir(buildPath)
-		for _, arch := range archEntries {
-			if !arch.IsDir() {
-				continue
-			}
-			moduleFiles, _ := d.os.ReadDir(filepath.Join(buildPath, arch.Name(), "module"))
-			for _, file := range moduleFiles {
-				if strings.HasSuffix(file.Name(), ".ko") {
-					log.V(1).Info("DKMS module already built", "name", moduleName, "version", moduleVersion, "kernel", kernelVersion)
-					return nil
-				}
-			}
-		}
-	}
-
-	// Build module for current kernel
-	stdout, stderr, err := d.cmd.RunCommand(ctx, "dkms", "build", "-m", moduleName, "-v", moduleVersion, "-k", kernelVersion)
-	if err != nil {
-		return fmt.Errorf("failed to build DKMS module: %w, stdout: %s, stderr: %s", err, stdout, stderr)
-	}
-
-	log.Info("DKMS module built successfully", "name", moduleName, "version", moduleVersion, "kernel", kernelVersion)
-	return nil
-}
-
-// dkmsInstall installs the built module
-func (d *driverMgr) dkmsInstall(ctx context.Context, moduleName, moduleVersion, kernelVersion string) error {
-	log := logr.FromContextOrDiscard(ctx)
-	log.V(1).Info("Installing DKMS module", "name", moduleName, "version", moduleVersion, "kernel", kernelVersion)
-
-	// Check if already installed
-	installed, err := d.dkmsStatus(ctx, moduleName, moduleVersion, kernelVersion)
-	if err != nil {
-		return fmt.Errorf("failed to check DKMS install status: %w", err)
-	}
-
-	if installed {
-		log.V(1).Info("DKMS module already installed", "name", moduleName, "version", moduleVersion, "kernel", kernelVersion)
-		return nil
-	}
-
-	// Install module
-	_, stderr, err := d.cmd.RunCommand(ctx, "dkms", "install", "-m", moduleName, "-v", moduleVersion, "-k", kernelVersion)
-	if err != nil {
-		return fmt.Errorf("failed to install DKMS module: %w, stderr: %s", err, stderr)
-	}
-
-	log.Info("DKMS module installed successfully", "name", moduleName, "version", moduleVersion, "kernel", kernelVersion)
-	return nil
-}
-
-// dkmsRemove deregisters and removes the DKMS-installed module files for the given
-// kernel.  It is called during inbox-driver restore so that the module database
-// (depmod) resolves mlx5_core to the inbox module rather than the DKMS-installed OFED
-// one.  A non-zero exit from "dkms remove" is treated as non-fatal because the module
-// may already be unregistered; the subsequent depmod call is always required.
-func (d *driverMgr) dkmsRemove(ctx context.Context, kernelVersion string) error {
-	log := logr.FromContextOrDiscard(ctx)
-
-	moduleName, moduleVersion, err := d.discoverDKMSModule(ctx)
-	if err != nil {
-		// Non-fatal: if the source packages are gone the DKMS entry is likely absent too.
-		// Match bash dkms_remove() which uses 'return 0' on discovery failure.
-		log.Info("Failed to discover DKMS module for removal, skipping DKMS deregistration", "error", err)
-		return nil
-	}
-
-	log.Info("Removing DKMS module to restore inbox driver priority",
-		"name", moduleName, "version", moduleVersion, "kernel", kernelVersion)
-
-	_, stderr, err := d.cmd.RunCommand(ctx, "dkms", "remove",
-		"-m", moduleName, "-v", moduleVersion, "-k", kernelVersion)
-	if err != nil {
-		// Not fatal: module may not be registered for this kernel yet.
-		log.Info("dkms remove returned non-zero (module may not be registered), continuing",
-			"name", moduleName, "version", moduleVersion, "kernel", kernelVersion,
-			"stderr", stderr, "error", err)
-	}
-
-	// Refresh the module database so modprobe now resolves mlx5_core to the inbox module.
-	if _, _, err := d.cmd.RunCommand(ctx, "depmod", kernelVersion); err != nil {
-		return fmt.Errorf("failed to run depmod after DKMS removal: %w", err)
-	}
-
-	log.Info("DKMS module removed and module database refreshed",
-		"name", moduleName, "version", moduleVersion, "kernel", kernelVersion)
-	return nil
-}
-
-// dkmsStatus checks if module is already installed for kernel
-func (d *driverMgr) dkmsStatus(ctx context.Context, moduleName, moduleVersion, kernelVersion string) (bool, error) {
-	log := logr.FromContextOrDiscard(ctx)
-
-	// Check DKMS status
-	stdout, _, err := d.cmd.RunCommand(ctx, "dkms", "status", moduleName, moduleVersion)
-	if err != nil {
-		// dkms status fails for unregistered modules; treat as not installed and do not propagate.
-		log.V(1).Info("dkms status failed, module not installed", "error", err)
-		// Return false to indicate module is not installed
-		// The error from dkms status is expected when module is not registered, so we don't propagate it
-		return false, nil
-	}
-
-	// Status format: module/version, kernel/version: installed
-	statusPattern := fmt.Sprintf("%s/%s.*%s.*installed",
-		regexp.QuoteMeta(moduleName),
-		regexp.QuoteMeta(moduleVersion),
-		regexp.QuoteMeta(kernelVersion))
-	matched, err := regexp.MatchString(statusPattern, stdout)
-	if err != nil {
-		return false, fmt.Errorf("failed to parse DKMS status: %w", err)
-	}
-
-	if matched {
-		log.V(1).Info("DKMS module is installed", "name", moduleName, "version", moduleVersion, "kernel", kernelVersion)
-		return true, nil
-	}
-
-	return false, nil
 }

@@ -24,6 +24,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/stretchr/testify/mock"
@@ -32,11 +34,79 @@ import (
 	"github.com/Mellanox/doca-driver-build/entrypoint/internal/constants"
 	"github.com/Mellanox/doca-driver-build/entrypoint/internal/dtk"
 	cmdMockPkg "github.com/Mellanox/doca-driver-build/entrypoint/internal/utils/cmd/mocks"
+	"github.com/Mellanox/doca-driver-build/entrypoint/internal/utils/doca"
 	"github.com/Mellanox/doca-driver-build/entrypoint/internal/utils/host"
 	hostMockPkg "github.com/Mellanox/doca-driver-build/entrypoint/internal/utils/host/mocks"
 	"github.com/Mellanox/doca-driver-build/entrypoint/internal/wrappers"
 	wrappersMockPkg "github.com/Mellanox/doca-driver-build/entrypoint/internal/wrappers/mocks"
 )
+
+// expectPrepareGCC expects the GCC setup that Build performs alongside the other build
+// prerequisites. It used to live in PreStart, which meant every start paid for it even
+// when the cache check went on to decide nothing needed compiling.
+//
+// /proc/version reports a kernel built with GCC 11, so each family resolves to its own
+// GCC 11 package. The RedHat case takes the fallback branch: gcc-toolset-11 is not in the
+// UBI repos, so it installs plain gcc and points the alternative at /usr/bin/gcc — which
+// is what the RHEL 9.8 node does, update-alternatives complaining to stderr but exiting 0.
+func expectPrepareGCC(ctx context.Context, cmdMock *cmdMockPkg.Interface,
+	osMock *wrappersMockPkg.OSWrapper, osType string,
+) {
+	osMock.EXPECT().ReadFile("/proc/version").Return([]byte(
+		"Linux version 5.4.0-74-generic (buildd@lcy01-amd64-001) (gcc version 11.5.0) "+
+			"#83-Ubuntu SMP Sat May 8 02:35:39 UTC 2021"), nil)
+
+	switch osType {
+	case constants.OSTypeUbuntu:
+		cmdMock.EXPECT().RunCommand(ctx, "apt-get", "-yq", "update").Return("", "", nil)
+		cmdMock.EXPECT().RunCommand(ctx, "apt-get", "-yq", "install", "gcc-11").Return("", "", nil)
+		cmdMock.EXPECT().RunCommand(ctx, "update-alternatives", "--install",
+			"/usr/bin/gcc", "gcc", "/usr/bin/gcc-11", "200").Return("", "", nil)
+	case constants.OSTypeSLES:
+		cmdMock.EXPECT().RunCommand(ctx, "zypper", "--non-interactive", "install",
+			"--no-recommends", "gcc11").Return("", "", nil)
+		cmdMock.EXPECT().RunCommand(ctx, "update-alternatives", "--install",
+			"/usr/bin/gcc", "gcc", "/usr/bin/gcc-11", "200").Return("", "", nil)
+	case constants.OSTypeRedHat:
+		cmdMock.EXPECT().RunCommand(ctx, "dnf", "list", "available", "gcc-toolset-11").
+			Return("", "", errors.New("no matching package"))
+		cmdMock.EXPECT().RunCommand(ctx, "dnf", "-q", "-y", "install", "gcc").Return("", "", nil)
+		cmdMock.EXPECT().RunCommand(ctx, "update-alternatives", "--install",
+			"/usr/bin/gcc", "gcc", "/usr/bin/gcc", "200").Return("", "", nil)
+	}
+}
+
+// expectDocaSourceStaging expects the per-build assembly of the driver source archive.
+//
+// The archive is built here rather than baked into the image because component selection
+// depends on ENABLE_NFSRDMA, which can differ between restarts of the same image. These
+// expectations describe ENABLE_NFSRDMA unset: only the base component is selected, so every
+// other component doca-kernel-support can build is excluded from the archive.
+//
+// The exclude patterns differ per packaging family because the two build functions look
+// their sources up differently — SOURCES tarballs on Debian, SRPMS on RPM.
+func expectDocaSourceStaging(ctx context.Context, cmdMock *cmdMockPkg.Interface,
+	osMock *wrappersMockPkg.OSWrapper, osType string,
+) {
+	excludes := []string{
+		"iser", "isert", "srp", "mlnx-nfsrdma", "mlnx-nvme",
+		"virtiofs", "fwctl", "knem", "xpmem", "kernel-mft",
+	}
+
+	args := []any{"czf", docaStagedSourceArchive}
+	for _, component := range excludes {
+		if osType == constants.OSTypeUbuntu {
+			args = append(args, "--exclude=*/SOURCES/"+component+"_*")
+		} else {
+			args = append(args, "--exclude=*/SRPMS/"+component+"-[0-9]*.src.rpm")
+		}
+	}
+	// doca-kernel-support rejects any top-level directory not named DOCA_KERNEL_SRC-*.
+	args = append(args, "--transform=s,^path,DOCA_KERNEL_SRC-path,", "-C", "/test/driver", "path")
+
+	osMock.EXPECT().MkdirAll(mock.Anything, mock.Anything).Return(nil)
+	cmdMock.EXPECT().RunCommand(ctx, "tar", args...).Return("", "", nil)
+}
 
 var _ = Describe("Driver", func() {
 	var (
@@ -166,12 +236,7 @@ var _ = Describe("Driver", func() {
 				cmdMock.EXPECT().RunCommand(ctx, "sh", "-c", "command -v update-ca-certificates").Return("", "", nil)
 				cmdMock.EXPECT().RunCommand(ctx, "sh", "-c", "update-ca-certificates || true").Return("", "", nil)
 
-				// Mock the main PreStart logic
-				hostMock.EXPECT().GetOSType(ctx).Return(constants.OSTypeUbuntu, nil)
-				osMock.EXPECT().ReadFile("/proc/version").Return([]byte("Linux version 5.4.0-74-generic (buildd@lcy01-amd64-001) (gcc version 11.5.0) #83-Ubuntu SMP Sat May 8 02:35:39 UTC 2021"), nil)
-				cmdMock.EXPECT().RunCommand(ctx, "apt-get", "-yq", "update").Return("", "", nil)
-				cmdMock.EXPECT().RunCommand(ctx, "apt-get", "-yq", "install", "gcc-11").Return("", "", nil)
-				cmdMock.EXPECT().RunCommand(ctx, "update-alternatives", "--install", "/usr/bin/gcc", "gcc", "/usr/bin/gcc-11", "200").Return("", "", nil)
+				// No GCC expectations: PreStart no longer prepares the compiler, Build does.
 
 				err := dm.PreStart(ctx)
 				Expect(err).NotTo(HaveOccurred())
@@ -202,12 +267,7 @@ var _ = Describe("Driver", func() {
 				cmdMock.EXPECT().RunCommand(ctx, "sh", "-c", "command -v update-ca-certificates").Return("", "", nil)
 				cmdMock.EXPECT().RunCommand(ctx, "sh", "-c", "update-ca-certificates || true").Return("", "", nil)
 
-				// Mock the main PreStart logic
-				hostMock.EXPECT().GetOSType(ctx).Return(constants.OSTypeUbuntu, nil)
-				osMock.EXPECT().ReadFile("/proc/version").Return([]byte("Linux version 5.4.0-74-generic (buildd@lcy01-amd64-001) (gcc version 11.5.0) #83-Ubuntu SMP Sat May 8 02:35:39 UTC 2021"), nil)
-				cmdMock.EXPECT().RunCommand(ctx, "apt-get", "-yq", "update").Return("", "", nil)
-				cmdMock.EXPECT().RunCommand(ctx, "apt-get", "-yq", "install", "gcc-11").Return("", "", nil)
-				cmdMock.EXPECT().RunCommand(ctx, "update-alternatives", "--install", "/usr/bin/gcc", "gcc", "/usr/bin/gcc-11", "200").Return("", "", nil)
+				// No GCC expectations: PreStart no longer prepares the compiler, Build does.
 
 				err := dm.PreStart(ctx)
 				Expect(err).NotTo(HaveOccurred())
@@ -224,12 +284,7 @@ var _ = Describe("Driver", func() {
 				cmdMock.EXPECT().RunCommand(ctx, "sh", "-c", "command -v update-ca-certificates").Return("", "", nil)
 				cmdMock.EXPECT().RunCommand(ctx, "sh", "-c", "update-ca-certificates || true").Return("", "", nil)
 
-				// Mock the main PreStart logic
-				hostMock.EXPECT().GetOSType(ctx).Return(constants.OSTypeUbuntu, nil)
-				osMock.EXPECT().ReadFile("/proc/version").Return([]byte("Linux version 5.4.0-74-generic (buildd@lcy01-amd64-001) (gcc version 11.5.0) #83-Ubuntu SMP Sat May 8 02:35:39 UTC 2021"), nil)
-				cmdMock.EXPECT().RunCommand(ctx, "apt-get", "-yq", "update").Return("", "", nil)
-				cmdMock.EXPECT().RunCommand(ctx, "apt-get", "-yq", "install", "gcc-11").Return("", "", nil)
-				cmdMock.EXPECT().RunCommand(ctx, "update-alternatives", "--install", "/usr/bin/gcc", "gcc", "/usr/bin/gcc-11", "200").Return("", "", nil)
+				// No GCC expectations: PreStart no longer prepares the compiler, Build does.
 
 				err := dm.PreStart(ctx)
 				Expect(err).To(HaveOccurred())
@@ -245,12 +300,7 @@ var _ = Describe("Driver", func() {
 				cmdMock.EXPECT().RunCommand(ctx, "sh", "-c", "command -v update-ca-certificates").Return("", "", nil)
 				cmdMock.EXPECT().RunCommand(ctx, "sh", "-c", "update-ca-certificates || true").Return("", "", nil)
 
-				// Mock the main PreStart logic
-				hostMock.EXPECT().GetOSType(ctx).Return(constants.OSTypeUbuntu, nil)
-				osMock.EXPECT().ReadFile("/proc/version").Return([]byte("Linux version 5.4.0-74-generic (buildd@lcy01-amd64-001) (gcc version 11.5.0) #83-Ubuntu SMP Sat May 8 02:35:39 UTC 2021"), nil)
-				cmdMock.EXPECT().RunCommand(ctx, "apt-get", "-yq", "update").Return("", "", nil)
-				cmdMock.EXPECT().RunCommand(ctx, "apt-get", "-yq", "install", "gcc-11").Return("", "", nil)
-				cmdMock.EXPECT().RunCommand(ctx, "update-alternatives", "--install", "/usr/bin/gcc", "gcc", "/usr/bin/gcc-11", "200").Return("", "", nil)
+				// No GCC expectations: PreStart no longer prepares the compiler, Build does.
 
 				err := dm.PreStart(ctx)
 				Expect(err).To(HaveOccurred())
@@ -626,142 +676,6 @@ var _ = Describe("Driver", func() {
 		})
 	})
 
-	Context("getPackageSuffix", func() {
-		BeforeEach(func() {
-			dm = New(constants.DriverContainerModeSources, cfg, cmdMock, hostMock, osMock).(*driverMgr)
-		})
-
-		It("should return -modules for Ubuntu when DKMS is disabled", func() {
-			suffix := dm.getPackageSuffix(constants.OSTypeUbuntu)
-			Expect(suffix).To(Equal("-modules"))
-		})
-
-		It("should return -dkms for Ubuntu when DKMS is enabled", func() {
-			cfg.UseDKMS = true
-			dm = New(constants.DriverContainerModeSources, cfg, cmdMock, hostMock, osMock).(*driverMgr)
-
-			suffix := dm.getPackageSuffix(constants.OSTypeUbuntu)
-			Expect(suffix).To(Equal("-dkms"))
-		})
-
-		It("should return empty string for SLES", func() {
-			suffix := dm.getPackageSuffix(constants.OSTypeSLES)
-			Expect(suffix).To(Equal(""))
-		})
-
-		It("should return empty string for RedHat", func() {
-			suffix := dm.getPackageSuffix(constants.OSTypeRedHat)
-			Expect(suffix).To(Equal(""))
-		})
-
-		It("should return empty string for OpenShift", func() {
-			suffix := dm.getPackageSuffix(constants.OSTypeOpenShift)
-			Expect(suffix).To(Equal(""))
-		})
-
-		It("should return empty string for unknown OS", func() {
-			suffix := dm.getPackageSuffix("unknown")
-			Expect(suffix).To(Equal(""))
-		})
-	})
-
-	Context("getBuildFlagsForOS", func() {
-		BeforeEach(func() {
-			dm = New(constants.DriverContainerModeSources, cfg, cmdMock, hostMock, osMock).(*driverMgr)
-		})
-
-		It("should include --without-dkms for Ubuntu when UseDKMS is false", func() {
-			cfg.UseDKMS = false
-			dm = New(constants.DriverContainerModeSources, cfg, cmdMock, hostMock, osMock).(*driverMgr)
-
-			flags := dm.getBuildFlagsForOS(constants.OSTypeUbuntu, "5.4.0-42-generic")
-			Expect(flags).To(ContainElement("--without-dkms"))
-			Expect(flags).To(ContainElement("--disable-kmp"))
-		})
-
-		It("should exclude --without-dkms for Ubuntu when UseDKMS is true", func() {
-			cfg.UseDKMS = true
-			dm = New(constants.DriverContainerModeSources, cfg, cmdMock, hostMock, osMock).(*driverMgr)
-
-			flags := dm.getBuildFlagsForOS(constants.OSTypeUbuntu, "5.4.0-42-generic")
-			Expect(flags).NotTo(ContainElement("--without-dkms"))
-			Expect(flags).To(ContainElement("--disable-kmp"))
-		})
-
-		It("should include --without-dkms for SLES when UseDKMS is false", func() {
-			cfg.UseDKMS = false
-			dm = New(constants.DriverContainerModeSources, cfg, cmdMock, hostMock, osMock).(*driverMgr)
-
-			flags := dm.getBuildFlagsForOS(constants.OSTypeSLES, "5.4.0-42-default")
-			Expect(flags).To(ContainElement("--without-dkms"))
-			Expect(flags).To(ContainElement("--disable-kmp"))
-			Expect(flags).To(ContainElement("--kernel-sources"))
-		})
-
-		It("should exclude --without-dkms for SLES when UseDKMS is true", func() {
-			cfg.UseDKMS = true
-			dm = New(constants.DriverContainerModeSources, cfg, cmdMock, hostMock, osMock).(*driverMgr)
-
-			flags := dm.getBuildFlagsForOS(constants.OSTypeSLES, "5.4.0-42-default")
-			Expect(flags).NotTo(ContainElement("--without-dkms"))
-			Expect(flags).To(ContainElement("--disable-kmp"))
-			Expect(flags).To(ContainElement("--kernel-sources"))
-		})
-
-		It("should include --without-dkms for RedHat when UseDKMS is false", func() {
-			cfg.UseDKMS = false
-			dm = New(constants.DriverContainerModeSources, cfg, cmdMock, hostMock, osMock).(*driverMgr)
-
-			flags := dm.getBuildFlagsForOS(constants.OSTypeRedHat, "5.4.0-42")
-			Expect(flags).To(ContainElement("--without-dkms"))
-			Expect(flags).To(ContainElement("--disable-kmp"))
-		})
-
-		It("should exclude --without-dkms for RedHat when UseDKMS is true", func() {
-			cfg.UseDKMS = true
-			dm = New(constants.DriverContainerModeSources, cfg, cmdMock, hostMock, osMock).(*driverMgr)
-
-			flags := dm.getBuildFlagsForOS(constants.OSTypeRedHat, "5.4.0-42")
-			Expect(flags).NotTo(ContainElement("--without-dkms"))
-			Expect(flags).To(ContainElement("--disable-kmp"))
-		})
-	})
-
-	Context("getDistroFlagsForOS", func() {
-		BeforeEach(func() {
-			dm = New(constants.DriverContainerModeSources, cfg, cmdMock, hostMock, osMock).(*driverMgr)
-		})
-
-		It("should pass explicit distro for RedHat", func() {
-			versionInfo := &host.RedhatVersionInfo{
-				MajorVersion:     9,
-				FullVersion:      "9.8",
-				OpenShiftVersion: "",
-			}
-			hostMock.EXPECT().GetRedHatVersionInfo(ctx).Return(versionInfo, nil)
-
-			flags, err := dm.getDistroFlagsForOS(ctx, constants.OSTypeRedHat)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(flags).To(Equal([]string{"--distro", "rhel9.8"}))
-		})
-
-		It("should not pass explicit distro for OpenShift", func() {
-			flags, err := dm.getDistroFlagsForOS(ctx, constants.OSTypeOpenShift)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(flags).To(BeEmpty())
-		})
-
-		It("should return RedHat version errors", func() {
-			expectedError := errors.New("failed to parse version")
-			hostMock.EXPECT().GetRedHatVersionInfo(ctx).Return(nil, expectedError)
-
-			flags, err := dm.getDistroFlagsForOS(ctx, constants.OSTypeRedHat)
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("failed to get RedHat version info for driver build"))
-			Expect(flags).To(BeNil())
-		})
-	})
-
 	Context("ensureRedHatHostModuleTree", func() {
 		const kernelVersion = "5.14.0-687.5.3.el9_8.x86_64"
 
@@ -882,65 +796,6 @@ var _ = Describe("Driver", func() {
 		})
 	})
 
-	Context("getAppendDriverBuildFlags", func() {
-		BeforeEach(func() {
-			dm = New(constants.DriverContainerModeSources, cfg, cmdMock, hostMock, osMock).(*driverMgr)
-		})
-
-		It("should return additional flags when EnableNfsRdma is false for Ubuntu", func() {
-			cfg.EnableNfsRdma = false
-			dm = New(constants.DriverContainerModeSources, cfg, cmdMock, hostMock, osMock).(*driverMgr)
-
-			flags := dm.getAppendDriverBuildFlags(constants.OSTypeUbuntu)
-			Expect(flags).To(Equal([]string{
-				"--without-mlnx-nfsrdma-modules",
-				"--without-mlnx-nvme-modules",
-			}))
-		})
-
-		It("should return DKMS package flags when EnableNfsRdma is false for Ubuntu with DKMS enabled", func() {
-			cfg.EnableNfsRdma = false
-			cfg.UseDKMS = true
-			dm = New(constants.DriverContainerModeSources, cfg, cmdMock, hostMock, osMock).(*driverMgr)
-
-			flags := dm.getAppendDriverBuildFlags(constants.OSTypeUbuntu)
-			Expect(flags).To(Equal([]string{
-				"--without-mlnx-nfsrdma-dkms",
-				"--without-mlnx-nvme-dkms",
-			}))
-		})
-
-		It("should return additional flags when EnableNfsRdma is false for SLES", func() {
-			cfg.EnableNfsRdma = false
-			dm = New(constants.DriverContainerModeSources, cfg, cmdMock, hostMock, osMock).(*driverMgr)
-
-			flags := dm.getAppendDriverBuildFlags(constants.OSTypeSLES)
-			Expect(flags).To(Equal([]string{
-				"--without-mlnx-nfsrdma",
-				"--without-mlnx-nvme",
-			}))
-		})
-
-		It("should return additional flags when EnableNfsRdma is false for RedHat", func() {
-			cfg.EnableNfsRdma = false
-			dm = New(constants.DriverContainerModeSources, cfg, cmdMock, hostMock, osMock).(*driverMgr)
-
-			flags := dm.getAppendDriverBuildFlags(constants.OSTypeRedHat)
-			Expect(flags).To(Equal([]string{
-				"--without-mlnx-nfsrdma",
-				"--without-mlnx-nvme",
-			}))
-		})
-
-		It("should return empty flags when EnableNfsRdma is true", func() {
-			cfg.EnableNfsRdma = true
-			dm = New(constants.DriverContainerModeSources, cfg, cmdMock, hostMock, osMock).(*driverMgr)
-
-			flags := dm.getAppendDriverBuildFlags(constants.OSTypeUbuntu)
-			Expect(flags).To(BeEmpty())
-		})
-	})
-
 	Context("installRedHatPrerequisites", func() {
 		BeforeEach(func() {
 			dm = New(constants.DriverContainerModeSources, cfg, cmdMock, hostMock, osMock).(*driverMgr)
@@ -954,49 +809,6 @@ var _ = Describe("Driver", func() {
 				OpenShiftVersion: "",
 			}
 			hostMock.EXPECT().GetRedHatVersionInfo(ctx).Return(versionInfo, nil)
-
-			// Mock getArchitecture call for EUS setup
-			cmdMock.EXPECT().RunCommand(ctx, "uname", "-m").Return("x86_64", "", nil)
-
-			// Mock setupEUSRepositories - EUS is available for 8.4
-			cmdMock.EXPECT().RunCommand(ctx, "dnf", "config-manager", "--set-enabled", "rhel-8-for-x86_64-baseos-eus-rpms").Return("", "", nil)
-
-			// Mock build directory check - not present, so kernel packages will be installed
-			osMock.EXPECT().Stat("/lib/modules/5.4.0-42/build").Return(nil, os.ErrNotExist)
-
-			// Mock getArchitecture call for kernel packages
-			cmdMock.EXPECT().RunCommand(ctx, "uname", "-m").Return("x86_64", "", nil)
-
-			// Mock installKernelPackages - packages are installed one by one
-			cmdMock.EXPECT().RunCommand(ctx, "dnf", "-q", "-y", "--setopt=skip_if_unavailable=True", "--releasever=8.4", "install", "kernel-5.4.0-42").Return("", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "dnf", "-q", "-y", "--setopt=skip_if_unavailable=True", "--releasever=8.4", "install", "kernel-headers-5.4.0-42").Return("", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "dnf", "-q", "-y", "--setopt=skip_if_unavailable=True", "--releasever=8.4", "install", "kernel-core-5.4.0-42").Return("", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "dnf", "-q", "-y", "--setopt=skip_if_unavailable=True", "--releasever=8.4", "install", "kernel-devel-5.4.0-42", "--allowerasing").Return("", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "dnf", "-q", "-y", "--setopt=skip_if_unavailable=True", "--releasever=8.4", "install", "kernel-devel-5.4.0-42", "kernel-modules-5.4.0-42").Return("", "", nil)
-
-			// Mock installRedHatDependencies
-			cmdMock.EXPECT().RunCommand(ctx, "dnf", "-q", "-y", "--setopt=skip_if_unavailable=True", "--releasever=8.4", "install", "elfutils-libelf-devel", "kernel-rpm-macros", "numactl-libs", "lsof", "rpm-build", "patch", "hostname").Return("", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "dnf", "makecache", "--releasever=8.4").Return("", "", nil)
-
-			err := dm.installRedHatPrerequisites(ctx, "5.4.0-42")
-			Expect(err).NotTo(HaveOccurred())
-		})
-
-		It("should install prerequisites for OpenShift with RHOCP repos", func() {
-			// Mock GetRedHatVersionInfo for OpenShift
-			versionInfo := &host.RedhatVersionInfo{
-				MajorVersion:     8,
-				FullVersion:      "8.4",
-				OpenShiftVersion: "4.9",
-			}
-			hostMock.EXPECT().GetRedHatVersionInfo(ctx).Return(versionInfo, nil)
-
-			// Mock getArchitecture call for OpenShift setup
-			cmdMock.EXPECT().RunCommand(ctx, "uname", "-m").Return("x86_64", "", nil)
-
-			// Mock setupOpenShiftRepositories
-			cmdMock.EXPECT().RunCommand(ctx, "dnf", "config-manager", "--set-enabled", "rhocp-4.9-for-rhel-8-x86_64-rpms").Return("", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "dnf", "makecache", "--releasever=8.4").Return("", "", nil)
 
 			// Mock getArchitecture call for EUS setup
 			cmdMock.EXPECT().RunCommand(ctx, "uname", "-m").Return("x86_64", "", nil)
@@ -1254,9 +1066,8 @@ var _ = Describe("Driver", func() {
 			hostMock.EXPECT().GetKernelVersion(ctx).Return("5.4.0-42-generic", nil)
 			hostMock.EXPECT().GetOSType(ctx).Return(constants.OSTypeUbuntu, nil)
 
-			// Mock installUbuntuPrerequisites (now runs before cache check)
-			cmdMock.EXPECT().RunCommand(ctx, "apt-get", "update").Return("", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "apt-get", "-yq", "install", "pkg-config", "linux-headers-5.4.0-42-generic").Return("", "", nil)
+			// No prerequisite install is expected: on Ubuntu it is deferred
+			// until the cache check has decided a build is needed, and here it fails first.
 
 			// Set inventory path to trigger the error path
 			dm.cfg.NvidiaNicDriversInventoryPath = "/test/inventory"
@@ -1277,9 +1088,9 @@ var _ = Describe("Driver", func() {
 			hostMock.EXPECT().GetKernelVersion(ctx).Return("5.4.0-42-generic", nil)
 			hostMock.EXPECT().GetOSType(ctx).Return(constants.OSTypeUbuntu, nil)
 
-			// Mock installUbuntuPrerequisites (now runs before cache check)
-			cmdMock.EXPECT().RunCommand(ctx, "apt-get", "update").Return("", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "apt-get", "-yq", "install", "pkg-config", "linux-headers-5.4.0-42-generic").Return("", "", nil)
+			// No linux-headers install is expected: a cache hit on Ubuntu
+			// compiles nothing, so the prerequisite install is skipped entirely. The
+			// apt-get update further down belongs to installUbuntuDriver.
 
 			// Mock checkDriverInventory to return false (skip build) - checksums and build config match
 			osMock.EXPECT().Stat(filepath.Join(inventoryDir, "5.4.0-42-generic", "test-version")).Return(nil, nil)          // inventory directory exists
@@ -1354,7 +1165,7 @@ var _ = Describe("Driver", func() {
 			checksumPath := inventoryPath + ".checksum"
 			buildConfigPath := inventoryPath + ".buildconfig"
 
-			staleConfig := "ENABLE_NFSRDMA=false\nUSE_DKMS=false\nAPPEND_DRIVER_BUILD_FLAGS="
+			staleConfig := "ENABLE_NFSRDMA=false\nAPPEND_DRIVER_BUILD_FLAGS="
 
 			osMock.EXPECT().Stat(inventoryPath).Return(nil, nil)                                  // inventory dir exists
 			osMock.EXPECT().Stat(checksumPath).Return(nil, nil)                                   // checksum file exists
@@ -1373,6 +1184,8 @@ var _ = Describe("Driver", func() {
 			hostMock.EXPECT().GetKernelVersion(ctx).Return("5.4.0-42-generic", nil)
 			hostMock.EXPECT().GetOSType(ctx).Return(constants.OSTypeUbuntu, nil)
 
+			expectPrepareGCC(ctx, cmdMock, osMock, constants.OSTypeUbuntu)
+
 			// Mock checkDriverInventory to return true (build needed) - no inventory path set
 			osMock.EXPECT().RemoveAll(mock.Anything).Return(nil)
 			cmdMock.EXPECT().RunCommand(ctx, "mkdir", "-p", mock.Anything).Return("", "", nil)
@@ -1381,83 +1194,19 @@ var _ = Describe("Driver", func() {
 			cmdMock.EXPECT().RunCommand(ctx, "apt-get", "update").Return("", "", nil)
 			cmdMock.EXPECT().RunCommand(ctx, "apt-get", "-yq", "install", "pkg-config", "linux-headers-5.4.0-42-generic").Return("", "", nil)
 
-			// UseDKMS false by default → install.pl must include --without-dkms
-			cmdMock.EXPECT().RunCommand(ctx, "/test/driver/path/install.pl",
-				"--without-depcheck", "--kernel", "5.4.0-42-generic", "--kernel-only", "--build-only",
-				"--with-mlnx-tools", "--without-knem-modules", "--without-iser-modules",
-				"--without-isert-modules", "--without-srp-modules", "--without-kernel-mft-modules",
-				"--without-mlnx-rdma-rxe-modules", "--disable-kmp", "--without-dkms",
-				"--without-xpmem", "--without-xpmem-modules",
-				"--without-mlnx-nfsrdma-modules",
-				"--without-mlnx-nvme-modules").Return("", "", nil)
+			// install.pl must include --without-dkms
+			expectDocaSourceStaging(ctx, cmdMock, osMock, constants.OSTypeUbuntu)
+			cmdMock.EXPECT().RunCommand(ctx, doca.KernelSupportBin, "--verbose", "--dirty",
+				"--kernel", "5.4.0-42-generic",
+				"--tarfile", docaStagedSourceArchive).Return("Building under /tmp/DOCA.test\n", "", nil)
 
 			// Mock copyBuildArtifacts - debug logging and copy
-			cmdMock.EXPECT().RunCommand(ctx, "uname", "-m").Return("x86_64", "", nil)
 			cmdMock.EXPECT().RunCommand(ctx, "sh", "-c", mock.Anything).Return("", "", nil) // ls -la source directory
 			cmdMock.EXPECT().RunCommand(ctx, "sh", "-c", mock.Anything).Return("", "", nil) // find .deb files
 			cmdMock.EXPECT().RunCommand(ctx, "sh", "-c", mock.Anything).Return("", "", nil) // ls -la destination directory
 			cmdMock.EXPECT().RunCommand(ctx, "sh", "-c", mock.Anything).Return("", "", nil) // cp command
 
 			// Note: storeBuildChecksum is not called when NvidiaNicDriversInventoryPath is empty
-
-			// Mock fixSourceLink
-			cmdMock.EXPECT().RunCommand(ctx, "uname", "-m").Return("x86_64", "", nil)
-			osMock.EXPECT().Readlink(mock.Anything).Return("", errors.New("not found"))
-
-			// Mock installDriver - check if kernel modules directory exists
-			osMock.EXPECT().Stat("/lib/modules/5.4.0-42-generic").Return(nil, os.ErrNotExist)
-			// Mock creating kernel modules directory
-			cmdMock.EXPECT().RunCommand(ctx, "mkdir", "-p", "/lib/modules/5.4.0-42-generic").Return("", "", nil)
-			// Mock creating modules.order and modules.builtin files
-			cmdMock.EXPECT().RunCommand(ctx, "touch", "/lib/modules/5.4.0-42-generic/modules.order").Return("", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "touch", "/lib/modules/5.4.0-42-generic/modules.builtin").Return("", "", nil)
-			// Mock Ubuntu driver installation
-			cmdMock.EXPECT().RunCommand(ctx, "apt-get", "update").Return("", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "sh", "-c", mock.Anything).Return("", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "sh", "-c", mock.MatchedBy(func(cmd string) bool {
-				return strings.Contains(cmd, "apt-get install -y") && strings.Contains(cmd, "*.deb")
-			})).Return("", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "depmod", "5.4.0-42-generic").Return("", "", nil)
-
-			// Mock ubuntuSyncNetworkConfigurationTools
-			osMock.EXPECT().Stat("/etc/network/interfaces").Return(nil, os.ErrNotExist)
-			osMock.EXPECT().Stat("/sbin/ifup").Return(nil, os.ErrNotExist)
-
-			err := dm.Build(ctx)
-			Expect(err).NotTo(HaveOccurred())
-		})
-
-		It("should build driver successfully for Ubuntu with DKMS enabled", func() {
-			cfg.UseDKMS = true
-			dm = New(constants.DriverContainerModeSources, cfg, cmdMock, hostMock, osMock).(*driverMgr)
-
-			hostMock.EXPECT().GetKernelVersion(ctx).Return("5.4.0-42-generic", nil)
-			hostMock.EXPECT().GetOSType(ctx).Return(constants.OSTypeUbuntu, nil)
-
-			// Mock checkDriverInventory to return true (build needed) - no inventory path set
-			osMock.EXPECT().RemoveAll(mock.Anything).Return(nil)
-			cmdMock.EXPECT().RunCommand(ctx, "mkdir", "-p", mock.Anything).Return("", "", nil)
-
-			// Mock installUbuntuPrerequisites
-			cmdMock.EXPECT().RunCommand(ctx, "apt-get", "update").Return("", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "apt-get", "-yq", "install", "pkg-config", "linux-headers-5.4.0-42-generic").Return("", "", nil)
-
-			// UseDKMS true → install.pl must NOT include --without-dkms
-			cmdMock.EXPECT().RunCommand(ctx, "/test/driver/path/install.pl",
-				"--without-depcheck", "--kernel", "5.4.0-42-generic", "--kernel-only", "--build-only",
-				"--with-mlnx-tools", "--without-knem-dkms", "--without-iser-dkms",
-				"--without-isert-dkms", "--without-srp-dkms", "--without-kernel-mft-dkms",
-				"--without-mlnx-rdma-rxe-dkms", "--disable-kmp",
-				"--without-xpmem", "--without-xpmem-modules", "--without-xpmem-dkms",
-				"--without-mlnx-nfsrdma-dkms",
-				"--without-mlnx-nvme-dkms").Return("", "", nil)
-
-			// Mock copyBuildArtifacts - debug logging and copy
-			cmdMock.EXPECT().RunCommand(ctx, "uname", "-m").Return("x86_64", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "sh", "-c", mock.Anything).Return("", "", nil) // ls -la source directory
-			cmdMock.EXPECT().RunCommand(ctx, "sh", "-c", mock.Anything).Return("", "", nil) // find .deb files
-			cmdMock.EXPECT().RunCommand(ctx, "sh", "-c", mock.Anything).Return("", "", nil) // ls -la destination directory
-			cmdMock.EXPECT().RunCommand(ctx, "sh", "-c", mock.Anything).Return("", "", nil) // cp command
 
 			// Mock fixSourceLink
 			cmdMock.EXPECT().RunCommand(ctx, "uname", "-m").Return("x86_64", "", nil)
@@ -1490,6 +1239,8 @@ var _ = Describe("Driver", func() {
 			hostMock.EXPECT().GetKernelVersion(ctx).Return("5.4.0-42-default", nil)
 			hostMock.EXPECT().GetOSType(ctx).Return(constants.OSTypeSLES, nil)
 
+			expectPrepareGCC(ctx, cmdMock, osMock, constants.OSTypeSLES)
+
 			// Mock checkDriverInventory to return true (build needed) - no inventory path set
 			// This will cause checkDriverInventory to return true
 			osMock.EXPECT().RemoveAll(mock.Anything).Return(nil)
@@ -1500,23 +1251,17 @@ var _ = Describe("Driver", func() {
 			// Mock installSLESPrerequisites
 			cmdMock.EXPECT().RunCommand(ctx, "zypper", "--non-interactive", "install", "--no-recommends", "kernel-default-devel=5.4.0-42").Return("", "", nil)
 
-			// Mock buildDriverFromSource - SLES specific arguments
-			cmdMock.EXPECT().RunCommand(ctx, "/test/driver/path/install.pl",
-				"--without-depcheck", "--kernel", "5.4.0-42-default", "--kernel-only", "--build-only",
-				"--with-mlnx-tools", "--without-knem", "--without-iser",
-				"--without-isert", "--without-srp", "--without-kernel-mft",
-				"--without-mlnx-rdma-rxe",
-				"--disable-kmp", "--without-dkms", "--kernel-sources",
-				"/lib/modules/5.4.0-42-default/build",
-				"--without-xpmem", "--without-xpmem-modules",
-				"--without-mlnx-nfsrdma", "--without-mlnx-nvme").Return("", "", nil)
+			// SLES builds with doca-kernel-support, like RedHat. The target kernel is named
+			// with --kernel, because kernel-default-devel provides /lib/modules/<ver>/build, and
+			// /etc/os-release is left alone: only the .sles15spN package tag depends on it.
+			expectDocaSourceStaging(ctx, cmdMock, osMock, constants.OSTypeSLES)
+			cmdMock.EXPECT().RunCommand(ctx, doca.KernelSupportBin, "--verbose", "--dirty",
+				"--kernel", "5.4.0-42-default",
+				"--tarfile", docaStagedSourceArchive).Return("Building under /tmp/DOCA.test\n", "", nil)
 
-			// Mock copyBuildArtifacts - debug logging and copy
-			cmdMock.EXPECT().RunCommand(ctx, "uname", "-m").Return("x86_64", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "sh", "-c", mock.Anything).Return("", "", nil) // ls -la source directory
-			cmdMock.EXPECT().RunCommand(ctx, "sh", "-c", mock.Anything).Return("", "", nil) // find .deb files
-			cmdMock.EXPECT().RunCommand(ctx, "sh", "-c", mock.Anything).Return("", "", nil) // ls -la destination directory
-			cmdMock.EXPECT().RunCommand(ctx, "sh", "-c", mock.Anything).Return("", "", nil) // cp command
+			// Collecting the tool's RPMs, the mlnx-tools rpmbuild and its package, then
+			// the listing and copy in copyBuildArtifacts.
+			cmdMock.EXPECT().RunCommand(ctx, "sh", "-c", mock.Anything).Return("", "", nil).Times(5)
 
 			// Note: storeBuildChecksum is not called when NvidiaNicDriversInventoryPath is empty
 
@@ -1531,7 +1276,7 @@ var _ = Describe("Driver", func() {
 			// Mock creating modules.order and modules.builtin files
 			cmdMock.EXPECT().RunCommand(ctx, "touch", "/lib/modules/5.4.0-42-default/modules.order").Return("", "", nil)
 			cmdMock.EXPECT().RunCommand(ctx, "touch", "/lib/modules/5.4.0-42-default/modules.builtin").Return("", "", nil)
-			// Mock RedHat driver installation (SLES uses RPM)
+			// RPM installation, shared with RedHat. The host module tree step is RedHat-only.
 			cmdMock.EXPECT().RunCommand(ctx, "rpm", "-ivh", "--replacepkgs", "--nodeps", mock.Anything).Return("", "", nil)
 			cmdMock.EXPECT().RunCommand(ctx, "depmod", "5.4.0-42-default").Return("", "", nil)
 
@@ -1542,6 +1287,8 @@ var _ = Describe("Driver", func() {
 		It("should build driver successfully for RedHat", func() {
 			hostMock.EXPECT().GetKernelVersion(ctx).Return("5.4.0-42", nil)
 			hostMock.EXPECT().GetOSType(ctx).Return(constants.OSTypeRedHat, nil)
+
+			expectPrepareGCC(ctx, cmdMock, osMock, constants.OSTypeRedHat)
 
 			// Mock checkDriverInventory to return true (build needed) - no inventory path set
 			// This will cause checkDriverInventory to return true
@@ -1569,23 +1316,25 @@ var _ = Describe("Driver", func() {
 			cmdMock.EXPECT().RunCommand(ctx, "dnf", "-q", "-y", "--setopt=skip_if_unavailable=True", "--releasever=8.4", "install", "elfutils-libelf-devel", "kernel-rpm-macros", "numactl-libs", "lsof", "rpm-build", "patch", "hostname").Return("", "", nil)
 			cmdMock.EXPECT().RunCommand(ctx, "dnf", "makecache", "--releasever=8.4").Return("", "", nil)
 
-			// Mock buildDriverFromSource - RedHat specific arguments
-			cmdMock.EXPECT().RunCommand(ctx, "/test/driver/path/install.pl",
-				"--without-depcheck", "--kernel", "5.4.0-42", "--kernel-only", "--build-only",
-				"--with-mlnx-tools", "--without-knem", "--without-iser",
-				"--without-isert", "--without-srp", "--without-kernel-mft",
-				"--without-mlnx-rdma-rxe", "--disable-kmp", "--without-dkms",
-				"--distro", "rhel8.4",
-				"--without-xpmem", "--without-xpmem-modules",
-				"--without-mlnx-nfsrdma",
-				"--without-mlnx-nvme").Return("", "", nil)
+			// Mock buildDriverFromSource. RedHat now builds with doca-kernel-support, so
+			// os-release is rewritten to the host's version first, and the target kernel
+			// is named by its source directory rather than with -k.
+			// The image reports 8.2, the host 8.4: the build must see the host's version,
+			// and the original content must be put back afterwards.
+			originalOsRelease := []byte("ID=\"rhel\"\nVERSION_ID=\"8.2\"\n")
+			osMock.EXPECT().ReadFile(osReleasePath).Return(originalOsRelease, nil)
+			osMock.EXPECT().WriteFile(osReleasePath,
+				[]byte("ID=\"rhel\"\nVERSION_ID=\"8.4\"\n"), os.FileMode(0o644)).Return(nil).Once()
+			osMock.EXPECT().WriteFile(osReleasePath,
+				originalOsRelease, os.FileMode(0o644)).Return(nil).Once()
+			expectDocaSourceStaging(ctx, cmdMock, osMock, constants.OSTypeRedHat)
+			cmdMock.EXPECT().RunCommand(ctx, doca.KernelSupportBin, "--verbose", "--dirty",
+				"-s", "/usr/src/kernels/5.4.0-42",
+				"--tarfile", docaStagedSourceArchive).Return("Building under /tmp/DOCA.test\n", "", nil)
 
-			// Mock copyBuildArtifacts - debug logging and copy
-			cmdMock.EXPECT().RunCommand(ctx, "uname", "-m").Return("x86_64", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "sh", "-c", mock.Anything).Return("", "", nil) // ls -la source directory
-			cmdMock.EXPECT().RunCommand(ctx, "sh", "-c", mock.Anything).Return("", "", nil) // find .deb files
-			cmdMock.EXPECT().RunCommand(ctx, "sh", "-c", mock.Anything).Return("", "", nil) // ls -la destination directory
-			cmdMock.EXPECT().RunCommand(ctx, "sh", "-c", mock.Anything).Return("", "", nil) // cp command
+			// Collecting the tool's RPMs, the mlnx-tools rpmbuild and its package, then
+			// the listing and copy in copyBuildArtifacts.
+			cmdMock.EXPECT().RunCommand(ctx, "sh", "-c", mock.Anything).Return("", "", nil).Times(5)
 
 			// Note: storeBuildChecksum is not called when NvidiaNicDriversInventoryPath is empty
 
@@ -1610,74 +1359,14 @@ var _ = Describe("Driver", func() {
 			Expect(err).NotTo(HaveOccurred())
 		})
 
-		It("should build driver successfully for OpenShift", func() {
+		It("should refuse to build on OpenShift without the DTK build", func() {
+			// RHCOS has no package manager for kernel prerequisites: DTK is the only build.
 			hostMock.EXPECT().GetKernelVersion(ctx).Return("5.4.0-42", nil)
 			hostMock.EXPECT().GetOSType(ctx).Return(constants.OSTypeOpenShift, nil)
-
-			// Mock checkDriverInventory to return true (build needed) - no inventory path set
-			// This will cause checkDriverInventory to return true
-			osMock.EXPECT().RemoveAll(mock.Anything).Return(nil)
-
-			// Mock createInventoryDirectory
-			cmdMock.EXPECT().RunCommand(ctx, "mkdir", "-p", mock.Anything).Return("", "", nil)
-
-			// Mock installRedHatPrerequisites for OpenShift
-			versionInfo := &host.RedhatVersionInfo{
-				MajorVersion:     8,
-				FullVersion:      "8.4",
-				OpenShiftVersion: "4.9",
-			}
-			hostMock.EXPECT().GetRedHatVersionInfo(ctx).Return(versionInfo, nil)
-			cmdMock.EXPECT().RunCommand(ctx, "uname", "-m").Return("x86_64", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "dnf", "config-manager", "--set-enabled", "rhocp-4.9-for-rhel-8-x86_64-rpms").Return("", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "dnf", "makecache", "--releasever=8.4").Return("", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "uname", "-m").Return("x86_64", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "dnf", "config-manager", "--set-enabled", "rhel-8-for-x86_64-baseos-eus-rpms").Return("", "", nil)
-			osMock.EXPECT().Stat("/lib/modules/5.4.0-42/build").Return(nil, os.ErrNotExist)
-			cmdMock.EXPECT().RunCommand(ctx, "dnf", "-q", "-y", "--setopt=skip_if_unavailable=True", "--releasever=8.4", "install", "kernel-5.4.0-42").Return("", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "dnf", "-q", "-y", "--setopt=skip_if_unavailable=True", "--releasever=8.4", "install", "kernel-headers-5.4.0-42").Return("", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "dnf", "-q", "-y", "--setopt=skip_if_unavailable=True", "--releasever=8.4", "install", "kernel-core-5.4.0-42").Return("", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "dnf", "-q", "-y", "--setopt=skip_if_unavailable=True", "--releasever=8.4", "install", "kernel-devel-5.4.0-42", "--allowerasing").Return("", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "dnf", "-q", "-y", "--setopt=skip_if_unavailable=True", "--releasever=8.4", "install", "kernel-devel-5.4.0-42", "kernel-modules-5.4.0-42").Return("", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "dnf", "-q", "-y", "--setopt=skip_if_unavailable=True", "--releasever=8.4", "install", "elfutils-libelf-devel", "kernel-rpm-macros", "numactl-libs", "lsof", "rpm-build", "patch", "hostname").Return("", "", nil)
-			// Note: dnf makecache --releasever=8.4 is already called by setupOpenShiftRepositories
-
-			// Mock buildDriverFromSource - OpenShift specific arguments (no --disable-kmp for OpenShift)
-			cmdMock.EXPECT().RunCommand(ctx, "/test/driver/path/install.pl",
-				"--without-depcheck", "--kernel", "5.4.0-42", "--kernel-only", "--build-only",
-				"--with-mlnx-tools", "--without-knem", "--without-iser",
-				"--without-isert", "--without-srp", "--without-kernel-mft",
-				"--without-mlnx-rdma-rxe",
-				"--without-xpmem", "--without-xpmem-modules",
-				"--without-mlnx-nfsrdma",
-				"--without-mlnx-nvme").Return("", "", nil)
-
-			// Mock copyBuildArtifacts - debug logging and copy
-			cmdMock.EXPECT().RunCommand(ctx, "uname", "-m").Return("x86_64", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "sh", "-c", mock.Anything).Return("", "", nil) // ls -la source directory
-			cmdMock.EXPECT().RunCommand(ctx, "sh", "-c", mock.Anything).Return("", "", nil) // find .deb files
-			cmdMock.EXPECT().RunCommand(ctx, "sh", "-c", mock.Anything).Return("", "", nil) // ls -la destination directory
-			cmdMock.EXPECT().RunCommand(ctx, "sh", "-c", mock.Anything).Return("", "", nil) // cp command
-
-			// Note: storeBuildChecksum is not called when NvidiaNicDriversInventoryPath is empty
-
-			// Mock fixSourceLink
-			cmdMock.EXPECT().RunCommand(ctx, "uname", "-m").Return("x86_64", "", nil)
-			osMock.EXPECT().Readlink(mock.Anything).Return("", errors.New("not found"))
-
-			// Mock installDriver - check if kernel modules directory exists
-			osMock.EXPECT().Stat("/lib/modules/5.4.0-42").Return(nil, os.ErrNotExist)
-			// Mock creating kernel modules directory
-			cmdMock.EXPECT().RunCommand(ctx, "mkdir", "-p", "/lib/modules/5.4.0-42").Return("", "", nil)
-			// Mock creating modules.order and modules.builtin files
-			cmdMock.EXPECT().RunCommand(ctx, "touch", "/lib/modules/5.4.0-42/modules.order").Return("", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "touch", "/lib/modules/5.4.0-42/modules.builtin").Return("", "", nil)
-			// Mock RedHat driver installation (OpenShift uses RPM)
-			cmdMock.EXPECT().RunCommand(ctx, "rpm", "-ivh", "--replacepkgs", "--nodeps", mock.Anything).Return("", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "depmod", "5.4.0-42").Return("", "", nil)
+			osMock.EXPECT().RemoveAll(mock.Anything).Return(nil).Maybe()
 
 			err := dm.Build(ctx)
-			Expect(err).NotTo(HaveOccurred())
+			Expect(err).To(MatchError(ContainSubstring("requires the DTK build")))
 		})
 
 		It("should not install kernel prerequisites for a DTK build", func() {
@@ -1714,6 +1403,8 @@ var _ = Describe("Driver", func() {
 			hostMock.EXPECT().GetKernelVersion(ctx).Return("5.4.0-42-generic", nil)
 			hostMock.EXPECT().GetOSType(ctx).Return(constants.OSTypeUbuntu, nil)
 
+			expectPrepareGCC(ctx, cmdMock, osMock, constants.OSTypeUbuntu)
+
 			// Mock installUbuntuPrerequisites (now runs before cache check)
 			cmdMock.EXPECT().RunCommand(ctx, "apt-get", "update").Return("", "", nil)
 			cmdMock.EXPECT().RunCommand(ctx, "apt-get", "-yq", "install", "pkg-config", "linux-headers-5.4.0-42-generic").Return("", "", nil)
@@ -1732,6 +1423,8 @@ var _ = Describe("Driver", func() {
 			hostMock.EXPECT().GetKernelVersion(ctx).Return("5.4.0-42-generic", nil)
 			hostMock.EXPECT().GetOSType(ctx).Return(constants.OSTypeUbuntu, nil)
 
+			expectPrepareGCC(ctx, cmdMock, osMock, constants.OSTypeUbuntu)
+
 			// Mock installUbuntuPrerequisites failure (now runs before cache check)
 			expectedError := errors.New("apt update failed")
 			cmdMock.EXPECT().RunCommand(ctx, "apt-get", "update").Return("", "", expectedError)
@@ -1744,6 +1437,8 @@ var _ = Describe("Driver", func() {
 		It("should return error when buildDriverFromSource fails", func() {
 			hostMock.EXPECT().GetKernelVersion(ctx).Return("5.4.0-42-generic", nil)
 			hostMock.EXPECT().GetOSType(ctx).Return(constants.OSTypeUbuntu, nil)
+
+			expectPrepareGCC(ctx, cmdMock, osMock, constants.OSTypeUbuntu)
 
 			// Mock checkDriverInventory to return true (build needed) - no inventory path set
 			// This will cause checkDriverInventory to return true
@@ -1758,14 +1453,10 @@ var _ = Describe("Driver", func() {
 
 			// Mock buildDriverFromSource failure - Ubuntu specific arguments
 			expectedError := errors.New("install.pl failed")
-			cmdMock.EXPECT().RunCommand(ctx, "/test/driver/path/install.pl",
-				"--without-depcheck", "--kernel", "5.4.0-42-generic", "--kernel-only", "--build-only",
-				"--with-mlnx-tools", "--without-knem-modules", "--without-iser-modules",
-				"--without-isert-modules", "--without-srp-modules", "--without-kernel-mft-modules",
-				"--without-mlnx-rdma-rxe-modules", "--disable-kmp", "--without-dkms",
-				"--without-xpmem", "--without-xpmem-modules",
-				"--without-mlnx-nfsrdma-modules",
-				"--without-mlnx-nvme-modules").Return("", "", expectedError)
+			expectDocaSourceStaging(ctx, cmdMock, osMock, constants.OSTypeUbuntu)
+			cmdMock.EXPECT().RunCommand(ctx, doca.KernelSupportBin, "--verbose", "--dirty",
+				"--kernel", "5.4.0-42-generic",
+				"--tarfile", docaStagedSourceArchive).Return("", "", expectedError)
 
 			err := dm.Build(ctx)
 			Expect(err).To(HaveOccurred())
@@ -1782,6 +1473,8 @@ var _ = Describe("Driver", func() {
 			hostMock.EXPECT().GetKernelVersion(ctx).Return("5.4.0-42-generic", nil)
 			hostMock.EXPECT().GetOSType(ctx).Return(constants.OSTypeUbuntu, nil)
 
+			expectPrepareGCC(ctx, cmdMock, osMock, constants.OSTypeUbuntu)
+
 			// Mock checkDriverInventory to return true (build needed) - inventory directory doesn't exist
 			osMock.EXPECT().Stat(mock.Anything).Return(nil, os.ErrNotExist) // inventory directory doesn't exist
 			osMock.EXPECT().RemoveAll(mock.Anything).Return(nil)
@@ -1794,30 +1487,31 @@ var _ = Describe("Driver", func() {
 			cmdMock.EXPECT().RunCommand(ctx, "apt-get", "-yq", "install", "pkg-config", "linux-headers-5.4.0-42-generic").Return("", "", nil)
 
 			// Mock buildDriverFromSource - Ubuntu specific arguments
-			cmdMock.EXPECT().RunCommand(ctx, "/test/driver/path/install.pl",
-				"--without-depcheck", "--kernel", "5.4.0-42-generic", "--kernel-only", "--build-only",
-				"--with-mlnx-tools", "--without-knem-modules", "--without-iser-modules",
-				"--without-isert-modules", "--without-srp-modules", "--without-kernel-mft-modules",
-				"--without-mlnx-rdma-rxe-modules", "--disable-kmp", "--without-dkms",
-				"--without-xpmem", "--without-xpmem-modules",
-				"--without-mlnx-nfsrdma-modules",
-				"--without-mlnx-nvme-modules").Return("", "", nil)
+			expectDocaSourceStaging(ctx, cmdMock, osMock, constants.OSTypeUbuntu)
+			cmdMock.EXPECT().RunCommand(ctx, doca.KernelSupportBin, "--verbose", "--dirty",
+				"--kernel", "5.4.0-42-generic",
+				"--tarfile", docaStagedSourceArchive).Return("Building under /tmp/DOCA.test\n", "", nil)
 
-			// Mock copyBuildArtifacts failure - debug logging and copy failure
-			cmdMock.EXPECT().RunCommand(ctx, "uname", "-m").Return("x86_64", "", nil)
+			// Mock copyBuildArtifacts failure. The build itself now issues several sh -c
+			// commands before copyBuildArtifacts runs, so each matcher has to identify its
+			// own: those have to succeed for the failure under test to be the one
+			// copyBuildArtifacts reports rather than an earlier one.
 			cmdMock.EXPECT().RunCommand(ctx, "sh", "-c", mock.MatchedBy(func(cmd string) bool {
-				return strings.Contains(cmd, "ls -la") && strings.Contains(cmd, "DEBS")
-			})).Return("", "", nil) // ls -la source directory
+				return strings.Contains(cmd, "/tmp/DOCA.test/packages")
+			})).Return("", "", nil) // collect packages from the tool's work directory
 			cmdMock.EXPECT().RunCommand(ctx, "sh", "-c", mock.MatchedBy(func(cmd string) bool {
-				return strings.Contains(cmd, "find") && strings.Contains(cmd, "*.deb")
-			})).Return("", "", nil) // find .deb files
+				return strings.Contains(cmd, "dpkg-buildpackage")
+			})).Return("", "", nil) // mlnx-tools build
 			cmdMock.EXPECT().RunCommand(ctx, "sh", "-c", mock.MatchedBy(func(cmd string) bool {
-				return strings.Contains(cmd, "ls -la") && !strings.Contains(cmd, "DEBS")
-			})).Return("", "", nil) // ls -la destination directory
+				return strings.HasPrefix(cmd, "mv ")
+			})).Return("", "", nil) // collect the mlnx-tools package
+			cmdMock.EXPECT().RunCommand(ctx, "sh", "-c", mock.MatchedBy(func(cmd string) bool {
+				return strings.HasPrefix(cmd, "ls -la")
+			})).Return("", "", nil) // list the build output directory
 			expectedError := errors.New("cp failed")
 			cmdMock.EXPECT().RunCommand(ctx, "sh", "-c", mock.MatchedBy(func(cmd string) bool {
-				return strings.Contains(cmd, "cp")
-			})).Return("", "", expectedError) // cp command fails
+				return strings.HasPrefix(cmd, "cp ") && strings.Contains(cmd, inventoryDir)
+			})).Return("", "", expectedError) // copy into the inventory fails
 
 			err := dm.Build(ctx)
 			Expect(err).To(HaveOccurred())
@@ -1834,6 +1528,8 @@ var _ = Describe("Driver", func() {
 			hostMock.EXPECT().GetKernelVersion(ctx).Return("5.4.0-42-generic", nil)
 			hostMock.EXPECT().GetOSType(ctx).Return(constants.OSTypeUbuntu, nil)
 
+			expectPrepareGCC(ctx, cmdMock, osMock, constants.OSTypeUbuntu)
+
 			// Mock checkDriverInventory to return true (build needed) - inventory directory doesn't exist
 			osMock.EXPECT().Stat(mock.Anything).Return(nil, os.ErrNotExist) // inventory directory doesn't exist
 			osMock.EXPECT().RemoveAll(mock.Anything).Return(nil)
@@ -1846,18 +1542,17 @@ var _ = Describe("Driver", func() {
 			cmdMock.EXPECT().RunCommand(ctx, "apt-get", "-yq", "install", "pkg-config", "linux-headers-5.4.0-42-generic").Return("", "", nil)
 
 			// Mock buildDriverFromSource - Ubuntu specific arguments
-			cmdMock.EXPECT().RunCommand(ctx, "/test/driver/path/install.pl",
-				"--without-depcheck", "--kernel", "5.4.0-42-generic", "--kernel-only", "--build-only",
-				"--with-mlnx-tools", "--without-knem-modules", "--without-iser-modules",
-				"--without-isert-modules", "--without-srp-modules", "--without-kernel-mft-modules",
-				"--without-mlnx-rdma-rxe-modules", "--disable-kmp", "--without-dkms",
-				"--without-xpmem", "--without-xpmem-modules",
-				"--without-mlnx-nfsrdma-modules",
-				"--without-mlnx-nvme-modules").Return("", "", nil)
+			expectDocaSourceStaging(ctx, cmdMock, osMock, constants.OSTypeUbuntu)
+			cmdMock.EXPECT().RunCommand(ctx, doca.KernelSupportBin, "--verbose", "--dirty",
+				"--kernel", "5.4.0-42-generic",
+				"--tarfile", docaStagedSourceArchive).Return("Building under /tmp/DOCA.test\n", "", nil)
 
-			// Mock copyBuildArtifacts - debug logging and copy
+			// The build and copy issue five sh -c commands between them: collecting the
+			// tool's packages, the mlnx-tools build and its package, then the listing and
+			// copy in copyBuildArtifacts. The count has to be exact so that this catch-all
+			// is exhausted before the md5sum command below, which needs its own matcher.
 			cmdMock.EXPECT().RunCommand(ctx, "uname", "-m").Return("x86_64", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "sh", "-c", mock.Anything).Return("", "", nil).Times(4)
+			cmdMock.EXPECT().RunCommand(ctx, "sh", "-c", mock.Anything).Return("", "", nil).Times(5)
 
 			// Mock fixSourceLink
 			cmdMock.EXPECT().RunCommand(ctx, "uname", "-m").Return("x86_64", "", nil)
@@ -1881,6 +1576,8 @@ var _ = Describe("Driver", func() {
 			hostMock.EXPECT().GetKernelVersion(ctx).Return("5.4.0-42-generic", nil)
 			hostMock.EXPECT().GetOSType(ctx).Return(constants.OSTypeUbuntu, nil)
 
+			expectPrepareGCC(ctx, cmdMock, osMock, constants.OSTypeUbuntu)
+
 			// Mock checkDriverInventory to return true (build needed) - no inventory path set
 			// This will cause checkDriverInventory to return true
 			osMock.EXPECT().RemoveAll(mock.Anything).Return(nil)
@@ -1893,17 +1590,12 @@ var _ = Describe("Driver", func() {
 			cmdMock.EXPECT().RunCommand(ctx, "apt-get", "-yq", "install", "pkg-config", "linux-headers-5.4.0-42-generic").Return("", "", nil)
 
 			// Mock buildDriverFromSource - Ubuntu specific arguments
-			cmdMock.EXPECT().RunCommand(ctx, "/test/driver/path/install.pl",
-				"--without-depcheck", "--kernel", "5.4.0-42-generic", "--kernel-only", "--build-only",
-				"--with-mlnx-tools", "--without-knem-modules", "--without-iser-modules",
-				"--without-isert-modules", "--without-srp-modules", "--without-kernel-mft-modules",
-				"--without-mlnx-rdma-rxe-modules", "--disable-kmp", "--without-dkms",
-				"--without-xpmem", "--without-xpmem-modules",
-				"--without-mlnx-nfsrdma-modules",
-				"--without-mlnx-nvme-modules").Return("", "", nil)
+			expectDocaSourceStaging(ctx, cmdMock, osMock, constants.OSTypeUbuntu)
+			cmdMock.EXPECT().RunCommand(ctx, doca.KernelSupportBin, "--verbose", "--dirty",
+				"--kernel", "5.4.0-42-generic",
+				"--tarfile", docaStagedSourceArchive).Return("Building under /tmp/DOCA.test\n", "", nil)
 
 			// Mock copyBuildArtifacts - debug logging and copy
-			cmdMock.EXPECT().RunCommand(ctx, "uname", "-m").Return("x86_64", "", nil)
 			cmdMock.EXPECT().RunCommand(ctx, "sh", "-c", mock.Anything).Return("", "", nil) // ls -la source directory
 			cmdMock.EXPECT().RunCommand(ctx, "sh", "-c", mock.Anything).Return("", "", nil) // find .deb files
 			cmdMock.EXPECT().RunCommand(ctx, "sh", "-c", mock.Anything).Return("", "", nil) // ls -la destination directory
@@ -1939,16 +1631,20 @@ var _ = Describe("Driver", func() {
 			Expect(err).NotTo(HaveOccurred())
 		})
 
-		It("should handle unsupported OS type in installPrerequisitesForOS", func() {
+		It("should reject an unsupported OS type before doing any work", func() {
 			hostMock.EXPECT().GetKernelVersion(ctx).Return("5.4.0-42-generic", nil)
 			hostMock.EXPECT().GetOSType(ctx).Return("unsupported", nil)
 
-			// installPrerequisitesForOS now runs before cache check and fails immediately
-			// for unsupported OS types — no mkdir mock needed
+			// An unsupported OS is not on the doca-kernel-support path, so prerequisites
+			// are not deferred and GCC preparation runs first — it is what rejects the OS
+			// now, before installPrerequisitesForOS gets the chance to. Either way Build
+			// fails before the cache check, so no mkdir or inventory mocks are needed.
+			osMock.EXPECT().ReadFile("/proc/version").Return([]byte(
+				"Linux version 5.4.0-42-generic (gcc version 11.5.0) #1 SMP"), nil)
 
 			err := dm.Build(ctx)
 			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("failed to install prerequisites"))
+			Expect(err.Error()).To(ContainSubstring("unsupported OS type: unsupported"))
 		})
 
 		It("should skip storeBuildChecksum when inventory path is not set", func() {
@@ -1958,6 +1654,8 @@ var _ = Describe("Driver", func() {
 
 			hostMock.EXPECT().GetKernelVersion(ctx).Return("5.4.0-42-generic", nil)
 			hostMock.EXPECT().GetOSType(ctx).Return(constants.OSTypeUbuntu, nil)
+
+			expectPrepareGCC(ctx, cmdMock, osMock, constants.OSTypeUbuntu)
 
 			// Mock checkDriverInventory to return true (build needed) - no inventory path set
 			// This will cause checkDriverInventory to return true
@@ -1971,17 +1669,12 @@ var _ = Describe("Driver", func() {
 			cmdMock.EXPECT().RunCommand(ctx, "apt-get", "-yq", "install", "pkg-config", "linux-headers-5.4.0-42-generic").Return("", "", nil)
 
 			// Mock buildDriverFromSource - Ubuntu specific arguments
-			cmdMock.EXPECT().RunCommand(ctx, "/test/driver/path/install.pl",
-				"--without-depcheck", "--kernel", "5.4.0-42-generic", "--kernel-only", "--build-only",
-				"--with-mlnx-tools", "--without-knem-modules", "--without-iser-modules",
-				"--without-isert-modules", "--without-srp-modules", "--without-kernel-mft-modules",
-				"--without-mlnx-rdma-rxe-modules", "--disable-kmp", "--without-dkms",
-				"--without-xpmem", "--without-xpmem-modules",
-				"--without-mlnx-nfsrdma-modules",
-				"--without-mlnx-nvme-modules").Return("", "", nil)
+			expectDocaSourceStaging(ctx, cmdMock, osMock, constants.OSTypeUbuntu)
+			cmdMock.EXPECT().RunCommand(ctx, doca.KernelSupportBin, "--verbose", "--dirty",
+				"--kernel", "5.4.0-42-generic",
+				"--tarfile", docaStagedSourceArchive).Return("Building under /tmp/DOCA.test\n", "", nil)
 
 			// Mock copyBuildArtifacts - debug logging and copy
-			cmdMock.EXPECT().RunCommand(ctx, "uname", "-m").Return("x86_64", "", nil)
 			cmdMock.EXPECT().RunCommand(ctx, "sh", "-c", mock.Anything).Return("", "", nil) // ls -la source directory
 			cmdMock.EXPECT().RunCommand(ctx, "sh", "-c", mock.Anything).Return("", "", nil) // find .deb files
 			cmdMock.EXPECT().RunCommand(ctx, "sh", "-c", mock.Anything).Return("", "", nil) // ls -la destination directory
@@ -2068,205 +1761,6 @@ var _ = Describe("Driver", func() {
 			cmdMock.EXPECT().RunCommand(ctx, "mount", "-l").Return("/usr/src/ on /run/mellanox/drivers/usr/src/ type none", "", nil)
 			cmdMock.EXPECT().RunCommand(ctx, "umount", "-l", "-R", mountPath).Return("", "", nil)
 			cmdMock.EXPECT().RunCommand(ctx, "mount", "--rbind", "/mnt-src/", mountPath).Return("", "", nil)
-
-			result, err := dm.Load(ctx)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(result).To(BeFalse())
-			Expect(dm.newDriverLoaded).To(BeFalse())
-		})
-
-		It("should setup DKMS when UseDKMS is enabled and modules match", func() {
-			cfg.UseDKMS = true
-			dm = &driverMgr{
-				cfg:  cfg,
-				cmd:  cmdMock,
-				host: hostMock,
-				os:   osMock,
-			}
-
-			// Mock generateOfedModulesBlacklist (always called at start of Load)
-			blacklistFile, err := os.CreateTemp(tempDir, "blacklist")
-			Expect(err).NotTo(HaveOccurred())
-			osMock.EXPECT().Create(cfg.OfedBlacklistModulesFile).Return(blacklistFile, nil)
-			// Mock removeOfedModulesBlacklist (deferred cleanup)
-			osMock.EXPECT().Stat(cfg.OfedBlacklistModulesFile).Return(nil, nil)
-			osMock.EXPECT().RemoveAll(cfg.OfedBlacklistModulesFile).Return(nil)
-
-			// Mock DKMS setup (called before module check in Load when UseDKMS is true)
-			hostMock.EXPECT().GetKernelVersion(ctx).Return("5.4.0-42-generic", nil)
-			// Mock discoverDKMSModule - ReadDir /usr/src/
-			mockEntry := mockDirEntry{name: "mlnx-ofa_kernel-5.9-5.9.0.0.1.1.0", isDir: true}
-			osMock.EXPECT().ReadDir("/usr/src/").Return([]os.DirEntry{mockEntry}, nil)
-			// Mock Stat dkms.conf
-			osMock.EXPECT().Stat("/usr/src/mlnx-ofa_kernel-5.9-5.9.0.0.1.1.0/dkms.conf").Return(nil, nil)
-			// Mock ReadFile dkms.conf
-			osMock.EXPECT().ReadFile("/usr/src/mlnx-ofa_kernel-5.9-5.9.0.0.1.1.0/dkms.conf").Return([]byte("PACKAGE_NAME=\"mlnx-ofa_kernel\"\nPACKAGE_VERSION=\"5.9.0.0.1.1.0\"\n"), nil)
-			// Mock dkmsStatus - already installed
-			cmdMock.EXPECT().RunCommand(ctx, "dkms", "status", "mlnx-ofa_kernel", "5.9.0.0.1.1.0").Return("mlnx-ofa_kernel/5.9.0.0.1.1.0, 5.4.0-42-generic: installed", "", nil)
-
-			// Mock checkLoadedKmodSrcverVsModinfo to return true (modules match)
-			hostMock.EXPECT().LsMod(ctx).Return(map[string]host.LoadedModule{
-				"mlx5_core": {Name: "mlx5_core", RefCount: 1, UsedBy: []string{}},
-				"mlx5_ib":   {Name: "mlx5_ib", RefCount: 1, UsedBy: []string{}},
-				"ib_core":   {Name: "ib_core", RefCount: 1, UsedBy: []string{}},
-			}, nil)
-
-			// Mock modinfo calls for each module
-			cmdMock.EXPECT().RunCommand(ctx, "modinfo", "mlx5_core").Return("srcversion: ABC123", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "cat", "/sys/module/mlx5_core/srcversion").Return("ABC123", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "modinfo", "mlx5_ib").Return("srcversion: DEF456", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "cat", "/sys/module/mlx5_ib/srcversion").Return("DEF456", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "modinfo", "ib_core").Return("srcversion: GHI789", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "cat", "/sys/module/ib_core/srcversion").Return("GHI789", "", nil)
-
-			// Mock printLoadedDriverVersion
-			hostMock.EXPECT().LsMod(ctx).Return(map[string]host.LoadedModule{
-				"mlx5_core": {Name: "mlx5_core", RefCount: 1, UsedBy: []string{}},
-			}, nil)
-			cmdMock.EXPECT().RunCommand(ctx, "ls", "/sys/class/net/").Return("eth0 eth1", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "readlink", "/sys/class/net/eth0/device/driver").Return("../../../../bus/pci/drivers/mlx5_core", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "ethtool", "--driver", "eth0").Return("version: 5.0-1.0.0", "", nil)
-
-			// Mock mountRootfs (mount already exists scenario)
-			cmdMock.EXPECT().RunCommand(ctx, "mount", "--make-runbindable", "/sys").Return("", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "mount", "--make-private", "/sys").Return("", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "mount", "-l").Return("/usr/src/ on /run/mellanox/drivers/usr/src/ type none", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "umount", "-l", "-R", "").Return("", "", nil)
-			osMock.EXPECT().MkdirAll("", os.FileMode(0o755)).Return(nil)
-			cmdMock.EXPECT().RunCommand(ctx, "mount", "--rbind", "", "").Return("", "", nil)
-
-			result, err := dm.Load(ctx)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(result).To(BeFalse())
-			Expect(dm.newDriverLoaded).To(BeFalse())
-		})
-
-		It("should setup DKMS when UseDKMS is enabled on RHEL and modules match", func() {
-			cfg.UseDKMS = true
-			dm = &driverMgr{
-				cfg:  cfg,
-				cmd:  cmdMock,
-				host: hostMock,
-				os:   osMock,
-			}
-
-			// Mock generateOfedModulesBlacklist (always called at start of Load)
-			blacklistFile, err := os.CreateTemp(tempDir, "blacklist")
-			Expect(err).NotTo(HaveOccurred())
-			osMock.EXPECT().Create(cfg.OfedBlacklistModulesFile).Return(blacklistFile, nil)
-			// Mock removeOfedModulesBlacklist (deferred cleanup)
-			osMock.EXPECT().Stat(cfg.OfedBlacklistModulesFile).Return(nil, nil)
-			osMock.EXPECT().RemoveAll(cfg.OfedBlacklistModulesFile).Return(nil)
-
-			// Mock DKMS setup with RHEL kernel
-			hostMock.EXPECT().GetKernelVersion(ctx).Return("5.14.0-284.32.1.el9_2.x86_64", nil)
-			// Mock discoverDKMSModule - ReadDir /usr/src/
-			mockEntry := mockDirEntry{name: "mlnx-ofa_kernel-5.9-5.9.0.0.1.1.0", isDir: true}
-			osMock.EXPECT().ReadDir("/usr/src/").Return([]os.DirEntry{mockEntry}, nil)
-			// Mock Stat dkms.conf
-			osMock.EXPECT().Stat("/usr/src/mlnx-ofa_kernel-5.9-5.9.0.0.1.1.0/dkms.conf").Return(nil, nil)
-			// Mock ReadFile dkms.conf
-			osMock.EXPECT().ReadFile("/usr/src/mlnx-ofa_kernel-5.9-5.9.0.0.1.1.0/dkms.conf").Return([]byte("PACKAGE_NAME=\"mlnx-ofa_kernel\"\nPACKAGE_VERSION=\"5.9.0.0.1.1.0\"\n"), nil)
-			// Mock dkmsStatus - already installed
-			cmdMock.EXPECT().RunCommand(ctx, "dkms", "status", "mlnx-ofa_kernel", "5.9.0.0.1.1.0").Return("mlnx-ofa_kernel/5.9.0.0.1.1.0, 5.14.0-284.32.1.el9_2.x86_64: installed", "", nil)
-
-			// Mock checkLoadedKmodSrcverVsModinfo to return true (modules match)
-			hostMock.EXPECT().LsMod(ctx).Return(map[string]host.LoadedModule{
-				"mlx5_core": {Name: "mlx5_core", RefCount: 1, UsedBy: []string{}},
-				"mlx5_ib":   {Name: "mlx5_ib", RefCount: 1, UsedBy: []string{}},
-				"ib_core":   {Name: "ib_core", RefCount: 1, UsedBy: []string{}},
-			}, nil)
-
-			// Mock modinfo calls for each module
-			cmdMock.EXPECT().RunCommand(ctx, "modinfo", "mlx5_core").Return("srcversion: ABC123", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "cat", "/sys/module/mlx5_core/srcversion").Return("ABC123", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "modinfo", "mlx5_ib").Return("srcversion: DEF456", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "cat", "/sys/module/mlx5_ib/srcversion").Return("DEF456", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "modinfo", "ib_core").Return("srcversion: GHI789", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "cat", "/sys/module/ib_core/srcversion").Return("GHI789", "", nil)
-
-			// Mock printLoadedDriverVersion
-			hostMock.EXPECT().LsMod(ctx).Return(map[string]host.LoadedModule{
-				"mlx5_core": {Name: "mlx5_core", RefCount: 1, UsedBy: []string{}},
-			}, nil)
-			cmdMock.EXPECT().RunCommand(ctx, "ls", "/sys/class/net/").Return("eth0 eth1", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "readlink", "/sys/class/net/eth0/device/driver").Return("../../../../bus/pci/drivers/mlx5_core", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "ethtool", "--driver", "eth0").Return("version: 5.0-1.0.0", "", nil)
-
-			// Mock mountRootfs (mount already exists scenario)
-			cmdMock.EXPECT().RunCommand(ctx, "mount", "--make-runbindable", "/sys").Return("", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "mount", "--make-private", "/sys").Return("", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "mount", "-l").Return("/usr/src/ on /run/mellanox/drivers/usr/src/ type none", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "umount", "-l", "-R", "").Return("", "", nil)
-			osMock.EXPECT().MkdirAll("", os.FileMode(0o755)).Return(nil)
-			cmdMock.EXPECT().RunCommand(ctx, "mount", "--rbind", "", "").Return("", "", nil)
-
-			result, err := dm.Load(ctx)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(result).To(BeFalse())
-			Expect(dm.newDriverLoaded).To(BeFalse())
-		})
-
-		It("should skip dkms build/install when DtkOcpDriverBuild is true (kmod packages place modules)", func() {
-			cfg.UseDKMS = true
-			cfg.DtkOcpDriverBuild = true
-			dm = &driverMgr{
-				cfg:  cfg,
-				cmd:  cmdMock,
-				host: hostMock,
-				os:   osMock,
-			}
-
-			// Mock generateOfedModulesBlacklist
-			blacklistFile, err := os.CreateTemp(tempDir, "blacklist")
-			Expect(err).NotTo(HaveOccurred())
-			osMock.EXPECT().Create(cfg.OfedBlacklistModulesFile).Return(blacklistFile, nil)
-			osMock.EXPECT().Stat(cfg.OfedBlacklistModulesFile).Return(nil, nil)
-			osMock.EXPECT().RemoveAll(cfg.OfedBlacklistModulesFile).Return(nil)
-
-			// DKMS setup for DTK path: discovers module, checks status, does dkms add —
-			// then returns early without dkms build or dkms install.
-			hostMock.EXPECT().GetKernelVersion(ctx).Return("5.14.0-570.78.1.el9_6.x86_64", nil)
-			mockEntry := mockDirEntry{name: "mlnx-ofa_kernel-2604.0.43-1", isDir: true}
-			osMock.EXPECT().ReadDir("/usr/src/").Return([]os.DirEntry{mockEntry}, nil)
-			osMock.EXPECT().Stat("/usr/src/mlnx-ofa_kernel-2604.0.43-1/dkms.conf").Return(nil, nil)
-			osMock.EXPECT().ReadFile("/usr/src/mlnx-ofa_kernel-2604.0.43-1/dkms.conf").
-				Return([]byte("PACKAGE_NAME=\"mlnx-ofa_kernel\"\nPACKAGE_VERSION=\"2604.0.43-1\"\n"), nil)
-			// Not yet installed — triggers dkms add path
-			cmdMock.EXPECT().RunCommand(ctx, "dkms", "status", "mlnx-ofa_kernel", "2604.0.43-1").Return("", "", nil)
-			// dkms add status check (already added check inside dkmsAdd)
-			cmdMock.EXPECT().RunCommand(ctx, "dkms", "status", "mlnx-ofa_kernel", "2604.0.43-1").Return("", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "dkms", "add", "-m", "mlnx-ofa_kernel", "-v", "2604.0.43-1").Return("", "", nil)
-			// dkms build and dkms install must NOT be called (DTK path returns after dkms add)
-
-			// Mock checkLoadedKmodSrcverVsModinfo — modules match
-			hostMock.EXPECT().LsMod(ctx).Return(map[string]host.LoadedModule{
-				"mlx5_core": {Name: "mlx5_core", RefCount: 1, UsedBy: []string{}},
-				"mlx5_ib":   {Name: "mlx5_ib", RefCount: 1, UsedBy: []string{}},
-				"ib_core":   {Name: "ib_core", RefCount: 1, UsedBy: []string{}},
-			}, nil)
-			cmdMock.EXPECT().RunCommand(ctx, "modinfo", "mlx5_core").Return("srcversion: ABC123", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "cat", "/sys/module/mlx5_core/srcversion").Return("ABC123", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "modinfo", "mlx5_ib").Return("srcversion: DEF456", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "cat", "/sys/module/mlx5_ib/srcversion").Return("DEF456", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "modinfo", "ib_core").Return("srcversion: GHI789", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "cat", "/sys/module/ib_core/srcversion").Return("GHI789", "", nil)
-
-			// Mock printLoadedDriverVersion
-			hostMock.EXPECT().LsMod(ctx).Return(map[string]host.LoadedModule{
-				"mlx5_core": {Name: "mlx5_core", RefCount: 1, UsedBy: []string{}},
-			}, nil)
-			cmdMock.EXPECT().RunCommand(ctx, "ls", "/sys/class/net/").Return("eth0", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "readlink", "/sys/class/net/eth0/device/driver").Return("../../../../bus/pci/drivers/mlx5_core", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "ethtool", "--driver", "eth0").Return("version: 5.0-1.0.0", "", nil)
-
-			// Mock mountRootfs
-			cmdMock.EXPECT().RunCommand(ctx, "mount", "--make-runbindable", "/sys").Return("", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "mount", "--make-private", "/sys").Return("", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "mount", "-l").Return("/usr/src/ on /run/mellanox/drivers/usr/src/ type none", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "umount", "-l", "-R", "").Return("", "", nil)
-			osMock.EXPECT().MkdirAll("", os.FileMode(0o755)).Return(nil)
-			cmdMock.EXPECT().RunCommand(ctx, "mount", "--rbind", "", "").Return("", "", nil)
 
 			result, err := dm.Load(ctx)
 			Expect(err).NotTo(HaveOccurred())
@@ -4907,37 +4401,67 @@ var _ = Describe("Driver DTK setup", func() {
 		tempDir = GinkgoT().TempDir()
 	})
 
-	Context("dtkSetupDriverBuild dtk.env generation", func() {
-		// mockCpCalls sets up the three RunCommand expectations for the cp invocations
-		// inside dtkSetupDriverBuild (driver sources, entrypoint binary, build script).
-		mockCpCalls := func(dm *driverMgr, sharedDir string) {
-			srcDir := dm.cfg.NvidiaNicDriverPath
-			destDir := filepath.Join(sharedDir, "MLNX_OFED_SRC-"+dm.cfg.NvidiaNicDriverVer)
-			cmdMock.EXPECT().RunCommand(mock.Anything, "cp", "-rT", srcDir, destDir).Return("", "", nil)
-			// Files are copied to a temp sibling and renamed so a running binary can be replaced.
-			entrypointDest := filepath.Join(sharedDir, "entrypoint")
-			cmdMock.EXPECT().RunCommand(mock.Anything, "cp", "/root/entrypoint", entrypointDest+".tmp").Return("", "", nil)
-			cmdMock.EXPECT().RunCommand(mock.Anything, "mv", "-f", entrypointDest+".tmp", entrypointDest).Return("", "", nil)
-			scriptDest := filepath.Join(sharedDir, filepath.Base(constants.DtkOcpBuildScriptPath))
-			cmdMock.EXPECT().RunCommand(mock.Anything, "cp", constants.DtkOcpBuildScriptPath, scriptDest+".tmp").Return("", "", nil)
-			cmdMock.EXPECT().RunCommand(mock.Anything, "mv", "-f", scriptDest+".tmp", scriptDest).Return("", "", nil)
+	// mockCpCalls covers everything dtkSetupDriverBuild puts on the shared volume: the
+	// source archive, doca-kernel-support and its resources, the build dependency RPMs
+	// the driver-toolkit cannot install itself, the entrypoint binary and the loader.
+	mockCpCalls := func(dm *driverMgr, sharedDir string, times int) {
+		depsDir := GinkgoT().TempDir()
+		Expect(os.WriteFile(filepath.Join(depsDir, "createrepo_c-0.20.1.x86_64.rpm"),
+			nil, 0o644)).To(Succeed())
+		original := dtkBuildDepsImageDir
+		dtkBuildDepsImageDir = depsDir
+		DeferCleanup(func() { dtkBuildDepsImageDir = original })
+
+		// ENABLE_NFSRDMA is set in these fixtures, so mlnx-nfsrdma and mlnx-nvme are
+		// selected and everything else doca-kernel-support can build is excluded.
+		args := []any{"czf", filepath.Join(sharedDir, constants.DtkSourceArchiveName)}
+		for _, component := range []string{
+			"iser", "isert", "srp", "virtiofs", "fwctl", "knem", "xpmem", "kernel-mft",
+		} {
+			args = append(args, "--exclude=*/SRPMS/"+component+"-[0-9]*.src.rpm")
+		}
+		args = append(args, docaSourceTransformArg(dm.cfg.NvidiaNicDriverPath),
+			"-C", filepath.Dir(dm.cfg.NvidiaNicDriverPath),
+			filepath.Base(dm.cfg.NvidiaNicDriverPath))
+		cmdMock.EXPECT().RunCommand(mock.Anything, "tar", args...).Return("", "", nil).Times(times)
+
+		toolsDir := filepath.Join(sharedDir, constants.DtkToolsDirName)
+		for _, src := range doca.StagedFiles {
+			rel, err := filepath.Rel(doca.ToolsDir, src)
+			Expect(err).NotTo(HaveOccurred())
+			cmdMock.EXPECT().RunCommand(mock.Anything, "cp", "-f", src,
+				filepath.Join(toolsDir, rel)).Return("", "", nil).Times(times)
 		}
 
-		It("should write USE_DKMS=true into dtk.env when UseDKMS is true", func() {
+		cmdMock.EXPECT().RunCommand(mock.Anything, "cp", "-f",
+			filepath.Join(depsDir, "createrepo_c-0.20.1.x86_64.rpm"),
+			filepath.Join(sharedDir, constants.DtkBuildDepsDirName,
+				"createrepo_c-0.20.1.x86_64.rpm")).Return("", "", nil).Times(times)
+
+		// Files are copied to a temp sibling and renamed so a running binary can be replaced.
+		entrypointDest := filepath.Join(sharedDir, "entrypoint")
+		cmdMock.EXPECT().RunCommand(mock.Anything, "cp", "/root/entrypoint", entrypointDest+".tmp").Return("", "", nil).Times(times)
+		cmdMock.EXPECT().RunCommand(mock.Anything, "mv", "-f", entrypointDest+".tmp", entrypointDest).Return("", "", nil).Times(times)
+		scriptDest := filepath.Join(sharedDir, filepath.Base(constants.DtkOcpBuildScriptPath))
+		cmdMock.EXPECT().RunCommand(mock.Anything, "cp", constants.DtkOcpBuildScriptPath, scriptDest+".tmp").Return("", "", nil).Times(times)
+		cmdMock.EXPECT().RunCommand(mock.Anything, "mv", "-f", scriptDest+".tmp", scriptDest).Return("", "", nil).Times(times)
+	}
+
+	Context("dtkSetupDriverBuild dtk.env generation", func() {
+		It("should not write USE_DKMS into dtk.env", func() {
 			cfg := config.Config{
 				NvidiaNicDriverVer:  "26.04-0.5.3.0",
 				NvidiaNicDriverPath: "/run/mellanox/src/MLNX_OFED_SRC-26.04-0.5.3.0",
-				UseDKMS:             true,
 				EnableNfsRdma:       true,
 			}
 			dm := &driverMgr{cfg: cfg, cmd: cmdMock, host: hostMock, os: fixedBootIDOS{wrappers.NewOS()}}
 
-			sharedDir := filepath.Join(tempDir, "dkms-true")
+			sharedDir := filepath.Join(tempDir, "no-use-dkms")
 			startFlagPath := filepath.Join(sharedDir, "dtk_start_compile")
 			doneFlagPath := filepath.Join(sharedDir, "dtk_done_compile_ver")
 			kernelVersion := "5.14.0-687.13.1.el9_8.x86_64"
 
-			mockCpCalls(dm, sharedDir)
+			mockCpCalls(dm, sharedDir, 1)
 			hostMock.EXPECT().GetRedHatVersionInfo(ctx).Return(&host.RedhatVersionInfo{
 				MajorVersion:     4,
 				FullVersion:      "4.18",
@@ -4945,55 +4469,46 @@ var _ = Describe("Driver DTK setup", func() {
 				OpenShiftVersion: "4.18",
 			}, nil)
 
-			Expect(os.MkdirAll(sharedDir, 0o755)).To(Succeed())
-			failFlag := filepath.Join(sharedDir, constants.DtkFailedCompileFlag)
-			Expect(os.WriteFile(failFlag, []byte("previous failure"), 0o644)).To(Succeed())
-
-			err := dm.dtkSetupDriverBuild(ctx, sharedDir, startFlagPath, doneFlagPath, kernelVersion)
+			err := dm.dtkSetupDriverBuild(ctx, sharedDir, startFlagPath, doneFlagPath,
+				kernelVersion, constants.OSTypeOpenShift)
 			Expect(err).NotTo(HaveOccurred())
 
 			content, err := os.ReadFile(filepath.Join(sharedDir, "dtk.env"))
 			Expect(err).NotTo(HaveOccurred())
-			Expect(string(content)).To(ContainSubstring(`export USE_DKMS="true"`))
-			startBody, err := os.ReadFile(startFlagPath)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(string(startBody)).To(Equal("test-boot-id"))
-			_, err = os.Stat(failFlag)
-			Expect(os.IsNotExist(err)).To(BeTrue())
-			Expect(string(content)).To(ContainSubstring(`export APPEND_DRIVER_BUILD_FLAGS="--kernel 5.14.0-687.13.1.el9_8.x86_64 --distro rhel9.8"`))
-			// Sanity-check that other required fields are also present
-			Expect(string(content)).NotTo(ContainSubstring("USE_NEW_ENTRYPOINT"))
-			Expect(string(content)).To(ContainSubstring(`export NVIDIA_NIC_DRIVER_VER="26.04-0.5.3.0"`))
+			Expect(string(content)).NotTo(ContainSubstring("USE_DKMS"))
 		})
 
-		It("should write USE_DKMS=false into dtk.env when UseDKMS is false", func() {
+		It("starts from an empty packages directory for this driver version only", func() {
 			cfg := config.Config{
-				NvidiaNicDriverVer:  "26.04-0.5.3.0",
-				NvidiaNicDriverPath: "/run/mellanox/src/MLNX_OFED_SRC-26.04-0.5.3.0",
-				UseDKMS:             false,
+				NvidiaNicDriverVer:  "26.07-0.7.7.0",
+				NvidiaNicDriverPath: "/run/mellanox/src/MLNX_OFED_SRC-26.07-0.7.7.0",
 				EnableNfsRdma:       true,
 			}
 			dm := &driverMgr{cfg: cfg, cmd: cmdMock, host: hostMock, os: fixedBootIDOS{wrappers.NewOS()}}
 
-			sharedDir := filepath.Join(tempDir, "dkms-false")
-			startFlagPath := filepath.Join(sharedDir, "dtk_start_compile")
-			doneFlagPath := filepath.Join(sharedDir, "dtk_done_compile_ver")
-			kernelVersion := "5.14.0-687.13.1.el9_8.x86_64"
+			sharedDir := filepath.Join(tempDir, "stale-packages")
+			// The shared directory is per kernel, so an earlier driver version, and an
+			// earlier attempt for this one, may have left packages behind.
+			oldDir := dtk.PackagesDir(sharedDir, "26.04-0.5.3.0")
+			thisDir := dtk.PackagesDir(sharedDir, cfg.NvidiaNicDriverVer)
+			for _, dir := range []string{oldDir, thisDir} {
+				Expect(os.MkdirAll(dir, 0o755)).To(Succeed())
+				Expect(os.WriteFile(filepath.Join(dir, "kmod-old.rpm"), []byte("x"), 0o644)).To(Succeed())
+			}
 
-			mockCpCalls(dm, sharedDir)
+			mockCpCalls(dm, sharedDir, 1)
 			hostMock.EXPECT().GetRedHatVersionInfo(ctx).Return(&host.RedhatVersionInfo{
-				MajorVersion:     4,
-				FullVersion:      "4.18",
-				RHELVersion:      "9.8",
-				OpenShiftVersion: "4.18",
+				MajorVersion: 4, FullVersion: "4.18", RHELVersion: "9.8", OpenShiftVersion: "4.18",
 			}, nil)
 
-			err := dm.dtkSetupDriverBuild(ctx, sharedDir, startFlagPath, doneFlagPath, kernelVersion)
-			Expect(err).NotTo(HaveOccurred())
+			Expect(dm.dtkSetupDriverBuild(ctx, sharedDir, filepath.Join(sharedDir, "dtk_start_compile"),
+				filepath.Join(sharedDir, "dtk_done_compile_ver"), "5.14.0-687.13.1.el9_8.x86_64",
+				constants.OSTypeOpenShift)).To(Succeed())
 
-			content, err := os.ReadFile(filepath.Join(sharedDir, "dtk.env"))
-			Expect(err).NotTo(HaveOccurred())
-			Expect(string(content)).To(ContainSubstring(`export USE_DKMS="false"`))
+			Expect(thisDir).To(BeADirectory())
+			Expect(filepath.Join(thisDir, "kmod-old.rpm")).NotTo(BeAnExistingFile())
+			// Another version's packages stay, so rolling back to it still works.
+			Expect(filepath.Join(oldDir, "kmod-old.rpm")).To(BeAnExistingFile())
 		})
 
 		It("replaces the entrypoint by rename so a busy binary does not fail the copy", func() {
@@ -5028,7 +4543,7 @@ var _ = Describe("Driver DTK setup", func() {
 			sharedDir := GinkgoT().TempDir()
 			doneFlag := filepath.Join(sharedDir, "dtk_done_compile_26_04_0_5_3_0")
 			Expect(os.WriteFile(doneFlag, nil, 0o644)).To(Succeed())
-			rpmDir := filepath.Join(sharedDir, dtk.SourceDirName(ver), "RPMS", "redhat-release-9.8", "x86_64")
+			rpmDir := dtk.PackagesDir(sharedDir, ver)
 			Expect(os.MkdirAll(rpmDir, 0o755)).To(Succeed())
 			Expect(os.WriteFile(filepath.Join(rpmDir, "a.rpm"), []byte("x"), 0o644)).To(Succeed())
 
@@ -5104,7 +4619,6 @@ var _ = Describe("Driver DTK setup", func() {
 				NvidiaNicDriverPath: "/run/mellanox/src/MLNX_OFED_SRC-" + driverVer,
 				DtkOcpNicSharedDir:  tempDir,
 				EnableNfsRdma:       true,
-				UseDKMS:             true,
 			}
 			dm = &driverMgr{cfg: cfg, cmd: cmdMock, host: hostMock, os: fixedBootIDOS{wrappers.NewOS()}}
 			sharedDir = filepath.Join(tempDir, sanitizeKernelVersion(kernelVersion))
@@ -5116,19 +4630,7 @@ var _ = Describe("Driver DTK setup", func() {
 		})
 
 		expectPreparations := func(times int) {
-			destDir := filepath.Join(sharedDir, dtk.SourceDirName(driverVer))
-			cmdMock.EXPECT().RunCommand(mock.Anything, "cp", "-rT", dm.cfg.NvidiaNicDriverPath, destDir).
-				Return("", "", nil).Times(times)
-			entrypointDest := filepath.Join(sharedDir, "entrypoint")
-			cmdMock.EXPECT().RunCommand(mock.Anything, "cp", "/root/entrypoint", entrypointDest+".tmp").
-				Return("", "", nil).Times(times)
-			cmdMock.EXPECT().RunCommand(mock.Anything, "mv", "-f", entrypointDest+".tmp", entrypointDest).
-				Return("", "", nil).Times(times)
-			scriptDest := filepath.Join(sharedDir, filepath.Base(constants.DtkOcpBuildScriptPath))
-			cmdMock.EXPECT().RunCommand(mock.Anything, "cp", constants.DtkOcpBuildScriptPath, scriptDest+".tmp").
-				Return("", "", nil).Times(times)
-			cmdMock.EXPECT().RunCommand(mock.Anything, "mv", "-f", scriptDest+".tmp", scriptDest).
-				Return("", "", nil).Times(times)
+			mockCpCalls(dm, sharedDir, times)
 			hostMock.EXPECT().GetRedHatVersionInfo(mock.Anything).Return(&host.RedhatVersionInfo{
 				MajorVersion:     4,
 				FullVersion:      "4.18",
@@ -5153,17 +4655,18 @@ var _ = Describe("Driver DTK setup", func() {
 		It("prepares sources again after the sidecar reports a failed build", func() {
 			expectPreparations(2)
 			cmdMock.EXPECT().RunCommand(mock.Anything, "mkdir", "-p", inventory).Return("", "", nil)
-			cmdMock.EXPECT().RunCommand(mock.Anything, "uname", "-m").Return("x86_64", "", nil)
 			cmdMock.EXPECT().RunCommand(mock.Anything, "cp", "-f", mock.Anything, mock.Anything).Return("", "", nil)
+			// mlnx-tools is built, then collected, by the driver container itself.
+			cmdMock.EXPECT().RunCommand(mock.Anything, "sh", "-c", mock.Anything).Return("", "", nil).Times(2)
 
 			reportFailureThen(func(g Gomega) {
-				rpmDir := filepath.Join(sharedDir, dtk.SourceDirName(driverVer), "RPMS", "redhat-release-9.8", "x86_64")
+				rpmDir := dtk.PackagesDir(sharedDir, dm.cfg.NvidiaNicDriverVer)
 				g.Expect(os.MkdirAll(rpmDir, 0o755)).To(Succeed())
 				g.Expect(os.WriteFile(filepath.Join(rpmDir, "a.rpm"), []byte("x"), 0o644)).To(Succeed())
 				g.Expect(os.WriteFile(doneFlag, nil, 0o644)).To(Succeed())
 			})
 
-			Expect(dm.buildDriverDTK(attemptCtx, kernelVersion, inventory)).To(Succeed())
+			Expect(dm.buildDriverDTK(attemptCtx, kernelVersion, inventory, constants.OSTypeOpenShift)).To(Succeed())
 			Expect(doneFlag).To(BeAnExistingFile())
 			Expect(failFlag).NotTo(BeAnExistingFile())
 		})
@@ -5175,7 +4678,7 @@ var _ = Describe("Driver DTK setup", func() {
 				g.Expect(os.WriteFile(failFlag, []byte(failReason), 0o644)).To(Succeed())
 			})
 
-			err := dm.buildAndWaitDTK(attemptCtx, sharedDir, startFlag, doneFlag, kernelVersion)
+			err := dm.buildAndWaitDTK(attemptCtx, sharedDir, startFlag, doneFlag, kernelVersion, constants.OSTypeOpenShift)
 			Expect(err).To(MatchError(ContainSubstring("failed waiting for DTK build")))
 			Expect(errors.Is(err, errDTKCompileFailed)).To(BeTrue())
 			Expect(err).To(MatchError(ContainSubstring(failReason)))
@@ -5184,7 +4687,7 @@ var _ = Describe("Driver DTK setup", func() {
 		It("does not prepare sources again when compilation times out", func() {
 			expectPreparations(1)
 
-			err := dm.buildAndWaitDTK(attemptCtx, sharedDir, startFlag, doneFlag, kernelVersion)
+			err := dm.buildAndWaitDTK(attemptCtx, sharedDir, startFlag, doneFlag, kernelVersion, constants.OSTypeOpenShift)
 			Expect(err).To(MatchError(ContainSubstring("timeout")))
 			Expect(err).To(MatchError(ContainSubstring("awaiting DTK compilation")))
 		})
@@ -5194,7 +4697,7 @@ var _ = Describe("Driver DTK setup", func() {
 			Expect(os.WriteFile(startFlag, []byte("test-boot-id"), 0o644)).To(Succeed())
 			Expect(os.WriteFile(doneFlag, nil, 0o644)).To(Succeed())
 
-			Expect(dm.buildAndWaitDTK(attemptCtx, sharedDir, startFlag, doneFlag, kernelVersion)).To(Succeed())
+			Expect(dm.buildAndWaitDTK(attemptCtx, sharedDir, startFlag, doneFlag, kernelVersion, constants.OSTypeOpenShift)).To(Succeed())
 			body, err := os.ReadFile(startFlag)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(string(body)).To(Equal("test-boot-id"))
@@ -5206,7 +4709,7 @@ var _ = Describe("Driver DTK setup", func() {
 			Expect(os.WriteFile(doneFlag, nil, 0o644)).To(Succeed())
 			expectPreparations(1)
 
-			Expect(dm.buildAndWaitDTK(attemptCtx, sharedDir, startFlag, doneFlag, kernelVersion)).To(Succeed())
+			Expect(dm.buildAndWaitDTK(attemptCtx, sharedDir, startFlag, doneFlag, kernelVersion, constants.OSTypeOpenShift)).To(Succeed())
 			body, err := os.ReadFile(startFlag)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(string(body)).To(Equal("test-boot-id"))
@@ -5225,102 +4728,112 @@ var _ = Describe("Driver DTK setup", func() {
 				g.Expect(os.WriteFile(doneFlag, nil, 0o644)).To(Succeed())
 			}()
 
-			Expect(dm.buildAndWaitDTK(attemptCtx, sharedDir, startFlag, doneFlag, kernelVersion)).To(Succeed())
+			Expect(dm.buildAndWaitDTK(attemptCtx, sharedDir, startFlag, doneFlag, kernelVersion, constants.OSTypeOpenShift)).To(Succeed())
 			Expect(doneFlag).To(BeAnExistingFile())
 		})
 	})
 })
 
-var _ = Describe("discoverDKMSModuleIn", func() {
-	const dkmsConf = `PACKAGE_NAME="mlnx-ofa_kernel"
-PACKAGE_VERSION="2604.0.43-1"
-`
-
-	var (
-		dm      *driverMgr
-		ctx     context.Context
-		srcBase string
+var _ = Describe("docaSourceTransformArg", func() {
+	DescribeTable("renames the source tree to the name doca-kernel-support requires",
+		func(driverPath, expected string) {
+			Expect(docaSourceTransformArg(driverPath)).To(Equal(expected))
+		},
+		Entry("OFED tree name is replaced, keeping the version",
+			"/run/mellanox/src/MLNX_OFED_SRC-26.10-069000",
+			`--transform=s,^MLNX_OFED_SRC-26\.10-069000,DOCA_KERNEL_SRC-26.10-069000,`),
+		Entry("a directory without the OFED prefix keeps its whole name as the version",
+			"/test/driver/path",
+			"--transform=s,^path,DOCA_KERNEL_SRC-path,"),
 	)
+})
 
-	BeforeEach(func() {
-		ctx = context.Background()
-		srcBase = GinkgoT().TempDir()
-		dm = &driverMgr{os: fixedBootIDOS{wrappers.NewOS()}}
+var _ = Describe("ensureSLESAdditionalModules", func() {
+	const envName = "ADDITIONAL_MODULES"
+
+	// restoreEnv puts ADDITIONAL_MODULES back to what it was before the spec ran.
+	restoreEnv := func() {
+		prev, was := os.LookupEnv(envName)
+		DeferCleanup(func() {
+			if was {
+				Expect(os.Setenv(envName, prev)).To(Succeed())
+			} else {
+				Expect(os.Unsetenv(envName)).To(Succeed())
+			}
+		})
+	}
+
+	BeforeEach(restoreEnv)
+
+	It("enables the Development Tools module on SLES when the variable is not set", func() {
+		Expect(os.Unsetenv(envName)).To(Succeed())
+		Expect(ensureSLESAdditionalModules(context.Background(), constants.OSTypeSLES)).To(Succeed())
+		Expect(os.Getenv(envName)).To(Equal("sle-module-development-tools"))
 	})
 
-	It("finds dkms.conf directly under mlnx-ofa_kernel-* directory", func() {
-		dir := filepath.Join(srcBase, "mlnx-ofa_kernel-2604.0.43-1")
-		Expect(os.MkdirAll(dir, 0755)).To(Succeed())
-		Expect(os.WriteFile(filepath.Join(dir, "dkms.conf"), []byte(dkmsConf), 0644)).To(Succeed())
-
-		name, version, err := dm.discoverDKMSModuleIn(ctx, srcBase)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(name).To(Equal("mlnx-ofa_kernel"))
-		Expect(version).To(Equal("2604.0.43-1"))
+	It("keeps a value chosen by the user", func() {
+		Expect(os.Setenv(envName, "sle-module-legacy")).To(Succeed())
+		Expect(ensureSLESAdditionalModules(context.Background(), constants.OSTypeSLES)).To(Succeed())
+		Expect(os.Getenv(envName)).To(Equal("sle-module-legacy"))
 	})
 
-	It("finds dkms.conf via a symlink to source directory (OFED 26.04 layout)", func() {
-		// Simulate: /usr/src/ofa_kernel-2604.0.43-1/source/dkms.conf
-		//           /usr/src/mlnx-ofa_kernel-2604.0.43-1 -> ofa_kernel-2604.0.43-1/source
-		realDir := filepath.Join(srcBase, "ofa_kernel-2604.0.43-1", "source")
-		Expect(os.MkdirAll(realDir, 0755)).To(Succeed())
-		Expect(os.WriteFile(filepath.Join(realDir, "dkms.conf"), []byte(dkmsConf), 0644)).To(Succeed())
-		Expect(os.Symlink(realDir, filepath.Join(srcBase, "mlnx-ofa_kernel-2604.0.43-1"))).To(Succeed())
-
-		name, version, err := dm.discoverDKMSModuleIn(ctx, srcBase)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(name).To(Equal("mlnx-ofa_kernel"))
-		Expect(version).To(Equal("2604.0.43-1"))
+	It("treats an explicitly empty value as an opt-out", func() {
+		Expect(os.Setenv(envName, "")).To(Succeed())
+		Expect(ensureSLESAdditionalModules(context.Background(), constants.OSTypeSLES)).To(Succeed())
+		value, set := os.LookupEnv(envName)
+		Expect(set).To(BeTrue())
+		Expect(value).To(BeEmpty())
 	})
 
-	It("finds dkms.conf nested under source/ subdirectory", func() {
-		// Simulate: /usr/src/ofa_kernel-2604.0.43-1/source/dkms.conf (no symlink)
-		sourceDir := filepath.Join(srcBase, "ofa_kernel-2604.0.43-1", "source")
-		Expect(os.MkdirAll(sourceDir, 0755)).To(Succeed())
-		Expect(os.WriteFile(filepath.Join(sourceDir, "dkms.conf"), []byte(dkmsConf), 0644)).To(Succeed())
+	Describe("warning about a user value without the module", func() {
+		var logs *strings.Builder
+		var ctx context.Context
 
-		name, version, err := dm.discoverDKMSModuleIn(ctx, srcBase)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(name).To(Equal("mlnx-ofa_kernel"))
-		Expect(version).To(Equal("2604.0.43-1"))
+		BeforeEach(func() {
+			logs = &strings.Builder{}
+			ctx = logr.NewContext(context.Background(), funcr.New(func(prefix, args string) {
+				logs.WriteString(prefix + args + "\n")
+			}, funcr.Options{}))
+		})
+
+		DescribeTable("warns only when a non-empty value leaves the module out",
+			func(value string, warns bool) {
+				Expect(os.Setenv(envName, value)).To(Succeed())
+				Expect(ensureSLESAdditionalModules(ctx, constants.OSTypeSLES)).To(Succeed())
+				Expect(os.Getenv(envName)).To(Equal(value))
+				if warns {
+					Expect(logs.String()).To(ContainSubstring("does not include sle-module-development-tools"))
+				} else {
+					Expect(logs.String()).NotTo(ContainSubstring("does not include"))
+				}
+			},
+			Entry("another module only", "sle-module-legacy", true),
+			Entry("the module among others", "sle-module-legacy, sle-module-development-tools", false),
+			Entry("the module alone", "sle-module-development-tools", false),
+			Entry("an empty value, which is the opt-out", "", false),
+			Entry("a lookalike name", "sle-module-development-tools-extra", true),
+		)
+
+		It("does not warn when it sets the default itself", func() {
+			Expect(os.Unsetenv(envName)).To(Succeed())
+			Expect(ensureSLESAdditionalModules(ctx, constants.OSTypeSLES)).To(Succeed())
+			Expect(logs.String()).NotTo(ContainSubstring("does not include"))
+		})
 	})
 
-	It("prefers mlnx-ofa_kernel-* over other directories", func() {
-		// Place a generic module first
-		genericDir := filepath.Join(srcBase, "some-other-module-1.0")
-		Expect(os.MkdirAll(genericDir, 0755)).To(Succeed())
-		genericConf := `PACKAGE_NAME="some-other-module"
-PACKAGE_VERSION="1.0"
-`
-		Expect(os.WriteFile(filepath.Join(genericDir, "dkms.conf"), []byte(genericConf), 0644)).To(Succeed())
-
-		// Place mlnx-ofa_kernel-* after
-		mlnxDir := filepath.Join(srcBase, "mlnx-ofa_kernel-2604.0.43-1")
-		Expect(os.MkdirAll(mlnxDir, 0755)).To(Succeed())
-		Expect(os.WriteFile(filepath.Join(mlnxDir, "dkms.conf"), []byte(dkmsConf), 0644)).To(Succeed())
-
-		name, version, err := dm.discoverDKMSModuleIn(ctx, srcBase)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(name).To(Equal("mlnx-ofa_kernel"))
-		Expect(version).To(Equal("2604.0.43-1"))
-	})
-
-	It("returns error when no dkms.conf found anywhere", func() {
-		Expect(os.MkdirAll(filepath.Join(srcBase, "some-dir"), 0755)).To(Succeed())
-
-		_, _, err := dm.discoverDKMSModuleIn(ctx, srcBase)
-		Expect(err).To(HaveOccurred())
-		Expect(err.Error()).To(ContainSubstring("no DKMS module found"))
-	})
+	DescribeTable("does nothing on other operating systems",
+		func(osType string) {
+			Expect(os.Unsetenv(envName)).To(Succeed())
+			Expect(ensureSLESAdditionalModules(context.Background(), osType)).To(Succeed())
+			_, set := os.LookupEnv(envName)
+			Expect(set).To(BeFalse())
+		},
+		Entry("Ubuntu", constants.OSTypeUbuntu),
+		Entry("RedHat", constants.OSTypeRedHat),
+	)
 })
 
 var _ = Describe("Unload", func() {
-	const (
-		kernelVersion = "5.4.0-42-generic"
-		moduleName    = "mlnx-ofa_kernel"
-		moduleVersion = "5.9.0.0.1.1.0"
-	)
-
 	var (
 		dm       *driverMgr
 		cmdMock  *cmdMockPkg.Interface
@@ -5337,15 +4850,6 @@ var _ = Describe("Unload", func() {
 		ctx = context.Background()
 		cfg = config.Config{}
 	})
-
-	// helper that sets up the standard discoverDKMSModule mocks via osMock
-	setupDiscoverDKMS := func() {
-		mockEntry := mockDirEntry{name: "mlnx-ofa_kernel-5.9-" + moduleVersion, isDir: true}
-		osMock.EXPECT().ReadDir("/usr/src/").Return([]os.DirEntry{mockEntry}, nil)
-		osMock.EXPECT().Stat("/usr/src/mlnx-ofa_kernel-5.9-"+moduleVersion+"/dkms.conf").Return(nil, nil)
-		osMock.EXPECT().ReadFile("/usr/src/mlnx-ofa_kernel-5.9-"+moduleVersion+"/dkms.conf").
-			Return([]byte("PACKAGE_NAME=\""+moduleName+"\"\nPACKAGE_VERSION=\""+moduleVersion+"\"\n"), nil)
-	}
 
 	// helper that sets up printLoadedDriverVersion mocks
 	setupPrintLoadedDriverVersion := func() {
@@ -5384,8 +4888,7 @@ var _ = Describe("Unload", func() {
 			osMock.EXPECT().Stat("/usr/sbin/mlnxofedctl").Return(nil, nil)
 		})
 
-		It("skips dkmsRemove and runs mlnxofedctl when UseDKMS is false", func() {
-			cfg.UseDKMS = false
+		It("runs mlnxofedctl to restore the inbox driver", func() {
 			dm = &driverMgr{cfg: cfg, cmd: cmdMock, host: hostMock, os: osMock}
 			dm.newDriverLoaded = true
 
@@ -5401,85 +4904,5 @@ var _ = Describe("Unload", func() {
 			Expect(result).To(BeTrue())
 		})
 
-		It("runs dkmsRemove then mlnxofedctl when UseDKMS is true", func() {
-			cfg.UseDKMS = true
-			dm = &driverMgr{cfg: cfg, cmd: cmdMock, host: hostMock, os: osMock}
-			dm.newDriverLoaded = true
-
-			hostMock.EXPECT().GetKernelVersion(ctx).Return(kernelVersion, nil)
-			setupDiscoverDKMS()
-			cmdMock.EXPECT().RunCommand(ctx, "dkms", "remove",
-				"-m", moduleName, "-v", moduleVersion, "-k", kernelVersion).
-				Return("", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "depmod", kernelVersion).Return("", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "env",
-				"MLX5_LOAD=yes", "UMAD_LOAD=yes", "UVERBS_LOAD=yes", "IPOIB_LOAD=yes",
-				"RDMA_CM_LOAD=yes", "RDMA_UCM_LOAD=yes",
-				"/usr/sbin/mlnxofedctl", "--alt-mods", "force-restart").
-				Return("", "", nil)
-			setupPrintLoadedDriverVersion()
-
-			result, err := dm.Unload(ctx)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(result).To(BeTrue())
-		})
-
-		It("continues (non-fatal) when dkms remove returns non-zero", func() {
-			cfg.UseDKMS = true
-			dm = &driverMgr{cfg: cfg, cmd: cmdMock, host: hostMock, os: osMock}
-			dm.newDriverLoaded = true
-
-			hostMock.EXPECT().GetKernelVersion(ctx).Return(kernelVersion, nil)
-			setupDiscoverDKMS()
-			cmdMock.EXPECT().RunCommand(ctx, "dkms", "remove",
-				"-m", moduleName, "-v", moduleVersion, "-k", kernelVersion).
-				Return("", "module not found", errors.New("exit status 6"))
-			cmdMock.EXPECT().RunCommand(ctx, "depmod", kernelVersion).Return("", "", nil)
-			cmdMock.EXPECT().RunCommand(ctx, "env",
-				"MLX5_LOAD=yes", "UMAD_LOAD=yes", "UVERBS_LOAD=yes", "IPOIB_LOAD=yes",
-				"RDMA_CM_LOAD=yes", "RDMA_UCM_LOAD=yes",
-				"/usr/sbin/mlnxofedctl", "--alt-mods", "force-restart").
-				Return("", "", nil)
-			setupPrintLoadedDriverVersion()
-
-			result, err := dm.Unload(ctx)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(result).To(BeTrue())
-		})
-
-		It("skips dkms deregistration (non-fatal) when DKMS module discovery fails", func() {
-			cfg.UseDKMS = true
-			dm = &driverMgr{cfg: cfg, cmd: cmdMock, host: hostMock, os: osMock}
-			dm.newDriverLoaded = true
-
-			hostMock.EXPECT().GetKernelVersion(ctx).Return(kernelVersion, nil)
-			// discoverDKMSModule finds nothing under /usr/src/
-			osMock.EXPECT().ReadDir("/usr/src/").Return([]os.DirEntry{}, nil)
-
-			// No dkms remove or depmod — but mlnxofedctl still runs
-			cmdMock.EXPECT().RunCommand(ctx, "env",
-				"MLX5_LOAD=yes", "UMAD_LOAD=yes", "UVERBS_LOAD=yes", "IPOIB_LOAD=yes",
-				"RDMA_CM_LOAD=yes", "RDMA_UCM_LOAD=yes",
-				"/usr/sbin/mlnxofedctl", "--alt-mods", "force-restart").
-				Return("", "", nil)
-			setupPrintLoadedDriverVersion()
-
-			result, err := dm.Unload(ctx)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(result).To(BeTrue())
-		})
-
-		It("returns error when GetKernelVersion fails during DKMS teardown", func() {
-			cfg.UseDKMS = true
-			dm = &driverMgr{cfg: cfg, cmd: cmdMock, host: hostMock, os: osMock}
-			dm.newDriverLoaded = true
-
-			hostMock.EXPECT().GetKernelVersion(ctx).Return("", errors.New("uname failed"))
-
-			result, err := dm.Unload(ctx)
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("failed to get kernel version for DKMS teardown"))
-			Expect(result).To(BeFalse())
-		})
 	})
 })
