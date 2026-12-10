@@ -52,7 +52,7 @@ $(MOCKERY): | $(LOCALBIN)
 
 GO_MOD_VERSION := $(shell grep '^go ' go.mod | awk '{print $$2}')
 GOLANGCI_LINT_VERSION ?= v2.15.0
-GOLANGCI_LINT = $(LOCALBIN)/golangci-lint-$(GOLANGCI_LINT_VERSION)
+GOLANGCI_LINT = $(LOCALBIN)/golangci-lint-$(GOLANGCI_LINT_VERSION)-go$(GO_MOD_VERSION)
 .PHONY: golangci-lint ## Build golangci-lint locally if necessary.
 golangci-lint: $(GOLANGCI_LINT)
 # GOTOOLCHAIN is set explicitly so the linter is always built with the Go version declared in go.mod,
