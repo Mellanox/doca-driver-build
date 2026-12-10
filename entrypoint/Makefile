@@ -50,14 +50,17 @@ mockery: $(MOCKERY) ## Download mockery locally if necessary.
 $(MOCKERY): | $(LOCALBIN)
 	GOBIN=$(LOCALBIN) go install github.com/vektra/mockery/v2@$(MOCKERY_VERSION)
 
-GOLANGCI_LINT = $(LOCALBIN)/golangci-lint
-GOLANGCI_LINT_VERSION ?= v2.12.2
-.PHONY: golangci-lint ## Download golangci-lint locally if necessary.
-golangci-lint:
-	@[ -f $(GOLANGCI_LINT) ] || { \
-	set -e ;\
-	curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/$(GOLANGCI_LINT_VERSION)/install.sh | sh -s -- -b $(shell dirname $(GOLANGCI_LINT)) $(GOLANGCI_LINT_VERSION) ;\
-	}
+GO_MOD_VERSION := $(shell grep '^go ' go.mod | awk '{print $$2}')
+GOLANGCI_LINT_VERSION ?= v2.15.0
+GOLANGCI_LINT = $(LOCALBIN)/golangci-lint-$(GOLANGCI_LINT_VERSION)-go$(GO_MOD_VERSION)
+.PHONY: golangci-lint ## Build golangci-lint locally if necessary.
+golangci-lint: $(GOLANGCI_LINT)
+# GOTOOLCHAIN is set explicitly so the linter is always built with the Go version declared in go.mod,
+# otherwise it refuses to lint modules targeting a newer Go version than it was built with.
+$(GOLANGCI_LINT): | $(LOCALBIN)
+	@echo "Installing golangci-lint $(GOLANGCI_LINT_VERSION) to $(LOCALBIN)"
+	GOBIN=$(LOCALBIN) GOTOOLCHAIN=go$(GO_MOD_VERSION) go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)
+	mv $(LOCALBIN)/golangci-lint $(GOLANGCI_LINT)
 
 ##@ General
 
