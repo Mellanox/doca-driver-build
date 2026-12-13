@@ -1107,6 +1107,31 @@ var _ = Describe("Driver", func() {
 			Expect(err).NotTo(HaveOccurred())
 		})
 
+		It("should install prerequisites for RHEL 9 RT 64k kernel on aarch64", func() {
+			// uname -r reports the RT 64k flavor as <version>.<arch>+rt-64k
+			kernelVersion := "5.14.0-570.12.1.el9_6.aarch64+rt-64k"
+			versionInfo := &host.RedhatVersionInfo{
+				MajorVersion: 9,
+				FullVersion:  "9.6",
+			}
+			hostMock.EXPECT().GetRedHatVersionInfo(ctx).Return(versionInfo, nil)
+			cmdMock.EXPECT().RunCommand(ctx, "uname", "-m").Return("aarch64", "", nil)
+			osMock.EXPECT().Stat("/lib/modules/"+kernelVersion+"/build").Return(nil, os.ErrNotExist)
+			cmdMock.EXPECT().RunCommand(ctx, "cp", "/host/etc/yum.repos.d/redhat.repo", "/etc/yum.repos.d/").Return("", "", nil)
+
+			// The packages are kernel-rt-64k-*, named without the "+rt-64k" flavor suffix
+			cmdMock.EXPECT().RunCommand(ctx, "dnf", "-q", "-y", "--setopt=skip_if_unavailable=True", "install",
+				"kernel-rt-64k-devel-5.14.0-570.12.1.el9_6.aarch64",
+				"kernel-rt-64k-modules-5.14.0-570.12.1.el9_6.aarch64").Return("", "", nil)
+
+			cmdMock.EXPECT().RunCommand(ctx, "dnf", "-q", "-y", "--setopt=skip_if_unavailable=True", "--releasever=9.6", "install",
+				"elfutils-libelf-devel", "kernel-rpm-macros", "numactl-libs", "lsof", "rpm-build", "patch", "hostname").Return("", "", nil)
+			cmdMock.EXPECT().RunCommand(ctx, "dnf", "makecache", "--releasever=9.6").Return("", "", nil)
+
+			err := dm.installRedHatPrerequisites(ctx, kernelVersion)
+			Expect(err).NotTo(HaveOccurred())
+		})
+
 		It("should install prerequisites for 64k kernel", func() {
 			// Mock GetRedHatVersionInfo
 			versionInfo := &host.RedhatVersionInfo{

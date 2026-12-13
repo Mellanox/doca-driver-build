@@ -1809,10 +1809,16 @@ func (d *driverMgr) analyzeKernelType(
 		rtHpSubstr = "rt-"
 
 		// Handle different RT kernel naming patterns
-		if strings.HasSuffix(kernelVersion, "rt") {
+		switch {
+		case strings.HasSuffix(kernelVersion, "rt"):
 			// RH9.X RT kernel pattern: 5.14.0-362.13.1.el9_3.x86_64+rt
 			kVer = trimKernelArchSuffix(kernelVersion) + "." + d.getArchitecture(ctx)
-		} else {
+		case strings.HasSuffix(kernelVersion, "rt-64k"):
+			// RH9.X RT kernel with 64k pages: 5.14.0-570.12.1.el9_6.aarch64+rt-64k,
+			// packaged as kernel-rt-64k-*
+			rtHpSubstr = "rt-64k-"
+			kVer = trimKernelArchSuffix(kernelVersion) + "." + d.getArchitecture(ctx)
+		default:
 			// RH8.X RT kernel pattern: 4.18.0-513.11.1.rt7.313.el8_9.x86_64
 			kVer = kernelVersion
 		}
