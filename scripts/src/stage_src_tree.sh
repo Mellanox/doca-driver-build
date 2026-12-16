@@ -1,12 +1,10 @@
 #!/bin/bash
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
-# Reshape a DOCA 3.6+ driver source directory into the MLNX_OFED_SRC tree layout that
-# install.pl expects, and stage the vendored installer scripts into it.
-#
-# DOCA 3.6 ships source packages and no installer scripts. install.pl resolves every path
-# relative to its own location (see README.md), so the source packages have to live in
-# SRPMS/ (RPM) or SOURCES/ (Debian) next to a copy of the script.
+# Move a DOCA 3.6+ driver source directory to the path the driver build reads
+# (NVIDIA_NIC_DRIVER_PATH) and normalise it to hold SRPMS/ (RPM) or SOURCES/ (Debian).
+# That is the layout doca-kernel-support is given: the entrypoint archives this directory
+# for the tool at run time.
 #
 # Two source layouts are accepted:
 #   nested  <dir>/SRPMS/*.src.rpm or <dir>/SOURCES/*.orig.tar.*   (published MLNX_OFED_SRC-<doca>-<build>)
@@ -15,8 +13,6 @@
 # Usage: stage_src_tree.sh <src-dir> <target-dir> <rpm|deb>
 
 set -euo pipefail
-
-VENDOR_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 if [ "$#" -ne 3 ]; then
     echo "usage: $(basename "$0") <src-dir> <target-dir> <rpm|deb>" >&2
@@ -29,15 +25,12 @@ FLAVOR="$3"
 
 case "${FLAVOR}" in
     rpm)
-        # install.pl reads $CWD/SRPMS/ and writes $CWD/RPMS/<dist>/<arch>/
         SOURCES_SUBDIR="SRPMS"
         SOURCES_GLOB="*.src.rpm"
         # Sanity anchor: without the kernel sources there is nothing to build
         KERNEL_PKG_GLOB="mlnx-ofa_kernel-*.src.rpm"
         ;;
     deb)
-        # The Debian install.pl hardcodes the literal string "SOURCES" when deriving
-        # package versions, so this directory name is not configurable
         SOURCES_SUBDIR="SOURCES"
         SOURCES_GLOB="*.orig.tar.*"
         KERNEL_PKG_GLOB="mlnx-ofed-kernel_*.orig.tar.*"
@@ -65,7 +58,7 @@ flat_sources=("${SRC_DIR}"/${SOURCES_GLOB})
 shopt -u nullglob
 
 if [ -d "${SRC_DIR}/${SOURCES_SUBDIR}" ]; then
-    # Nested layout: the packages already sit in the sub-directory install.pl reads
+    # Nested layout: the packages already sit in the sub-directory the build reads
     echo "Detected nested layout (${SOURCES_SUBDIR}/)"
     if [ "${same_dir}" = false ]; then
         mkdir -p "${TARGET_DIR}"
@@ -98,19 +91,6 @@ if [ "${#kernel_pkg[@]}" -eq 0 ]; then
 fi
 
 echo "${#sources[@]} source package(s) in ${SOURCES_SUBDIR}/"
-
-install -m 0755 "${VENDOR_DIR}/${FLAVOR}/install.pl" "${TARGET_DIR}/install.pl"
-install -m 0755 "${VENDOR_DIR}/${FLAVOR}/uninstall.sh" "${TARGET_DIR}/uninstall.sh"
-install -m 0755 "${VENDOR_DIR}/common.pl" "${TARGET_DIR}/common.pl"
-install -m 0644 "${VENDOR_DIR}/LICENSE" "${TARGET_DIR}/LICENSE"
-
-# Fail here rather than midway through rpmbuild/dpkg-buildpackage
-for f in install.pl common.pl; do
-    if [ ! -x "${TARGET_DIR}/${f}" ]; then
-        echo "error: ${TARGET_DIR}/${f} is missing or not executable" >&2
-        exit 1
-    fi
-done
 
 # Only remove the extracted archive directory once its contents have been claimed
 if [ "${same_dir}" = false ]; then
