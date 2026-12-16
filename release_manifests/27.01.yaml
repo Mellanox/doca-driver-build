@@ -1,4 +1,4 @@
-driver_version: 27.01-019000-0
+driver_version: 27.01-025000-0
 doca_version: 4.0.0
 precompiled:
 - os: ubuntu26.04
@@ -9,8 +9,8 @@ precompiled:
   - 7.0.0-1017-oracle
   - 7.0.0-1021-aws
   - 7.0.0-1024-azure
-  - 7.0.0-1027-nvidia
   - 7.0.0-48-generic
+  - 7.3.0-1003-nvidia
 - os: ubuntu24.04
   archs:
   - amd64
