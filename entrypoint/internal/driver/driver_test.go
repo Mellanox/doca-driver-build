@@ -450,8 +450,13 @@ var _ = Describe("Driver", func() {
 				hostMock.EXPECT().GetOSType(ctx).Return(constants.OSTypeSLES, nil)
 				osMock.EXPECT().ReadFile("/proc/version").Return([]byte("Linux version 5.3.18-59.27-default (gcc version 9.2.1 20190903) #1 SMP Wed Aug 14 12:54:40 UTC 2019"), nil)
 
+				// Mock prepareSLESReposDir
+				osMock.EXPECT().RemoveAll(slesWritableReposDir).Return(nil)
+				osMock.EXPECT().MkdirAll(slesWritableReposDir, os.FileMode(0o700)).Return(nil)
+				osMock.EXPECT().ReadDir(slesDefaultReposDir).Return([]os.DirEntry{}, nil)
+
 				// Mock zypper install
-				cmdMock.EXPECT().RunCommand(ctx, "zypper", "--non-interactive", "install", "--no-recommends", "gcc9").Return("", "", nil)
+				cmdMock.EXPECT().RunCommand(ctx, "zypper", "--non-interactive", "--reposd-dir", slesWritableReposDir, "install", "--no-recommends", "gcc9").Return("", "", nil)
 				// Mock update-alternatives
 				cmdMock.EXPECT().RunCommand(ctx, "update-alternatives", "--install", "/usr/bin/gcc", "gcc", "/usr/bin/gcc-9", "200").Return("", "", nil)
 
@@ -463,8 +468,13 @@ var _ = Describe("Driver", func() {
 				hostMock.EXPECT().GetOSType(ctx).Return(constants.OSTypeSLES, nil)
 				osMock.EXPECT().ReadFile("/proc/version").Return([]byte("Linux version 5.3.18-59.27-default (gcc version 9.2.1 20190903) #1 SMP Wed Aug 14 12:54:40 UTC 2019"), nil)
 
+				// Mock prepareSLESReposDir
+				osMock.EXPECT().RemoveAll(slesWritableReposDir).Return(nil)
+				osMock.EXPECT().MkdirAll(slesWritableReposDir, os.FileMode(0o700)).Return(nil)
+				osMock.EXPECT().ReadDir(slesDefaultReposDir).Return([]os.DirEntry{}, nil)
+
 				expectedErr := errors.New("zypper install failed")
-				cmdMock.EXPECT().RunCommand(ctx, "zypper", "--non-interactive", "install", "--no-recommends", "gcc9").Return("", "", expectedErr)
+				cmdMock.EXPECT().RunCommand(ctx, "zypper", "--non-interactive", "--reposd-dir", slesWritableReposDir, "install", "--no-recommends", "gcc9").Return("", "", expectedErr)
 
 				err := dm.prepareGCC(ctx)
 				Expect(err).To(HaveOccurred())
@@ -598,28 +608,149 @@ var _ = Describe("Driver", func() {
 		})
 	})
 
+	Context("prepareSLESReposDir", func() {
+		BeforeEach(func() {
+			dm = New(constants.DriverContainerModeSources, cfg, cmdMock, hostMock, osMock).(*driverMgr)
+		})
+
+		It("should copy repo files and skip subdirectories, then cache the directory", func() {
+			entries := []os.DirEntry{
+				mockDirEntry{name: "SLES.repo", isDir: false},
+				mockDirEntry{name: "subdir", isDir: true},
+			}
+			osMock.EXPECT().RemoveAll(slesWritableReposDir).Return(nil).Once()
+			osMock.EXPECT().MkdirAll(slesWritableReposDir, os.FileMode(0o700)).Return(nil).Once()
+			osMock.EXPECT().ReadDir(slesDefaultReposDir).Return(entries, nil).Once()
+			osMock.EXPECT().ReadFile("/etc/zypp/repos.d/SLES.repo").Return([]byte("[SLES]\nenabled=1\n"), nil).Once()
+			osMock.EXPECT().WriteFile("/tmp/zypp-repos.d/SLES.repo", []byte("[SLES]\nenabled=1\n"), os.FileMode(0o600)).Return(nil).Once()
+
+			dir, err := dm.prepareSLESReposDir(ctx)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(dir).To(Equal(slesWritableReposDir))
+
+			// Second call should return cached path without touching the filesystem again
+			dir2, err := dm.prepareSLESReposDir(ctx)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(dir2).To(Equal(slesWritableReposDir))
+		})
+
+		It("should succeed with empty writable directory when /etc/zypp/repos.d does not exist", func() {
+			osMock.EXPECT().RemoveAll(slesWritableReposDir).Return(nil)
+			osMock.EXPECT().MkdirAll(slesWritableReposDir, os.FileMode(0o700)).Return(nil)
+			osMock.EXPECT().ReadDir(slesDefaultReposDir).Return(nil, os.ErrNotExist)
+
+			dir, err := dm.prepareSLESReposDir(ctx)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(dir).To(Equal(slesWritableReposDir))
+		})
+
+		It("should return error when ReadDir fails with unexpected error", func() {
+			osMock.EXPECT().RemoveAll(slesWritableReposDir).Return(nil)
+			osMock.EXPECT().MkdirAll(slesWritableReposDir, os.FileMode(0o700)).Return(nil)
+			osMock.EXPECT().ReadDir(slesDefaultReposDir).Return(nil, errors.New("permission denied"))
+
+			_, err := dm.prepareSLESReposDir(ctx)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("failed to read SLES repos directory"))
+		})
+
+		It("should allow zypper refresh to write generated repo files when source repos.d is read-only", func() {
+			tmpRoot := GinkgoT().TempDir()
+			roSrcDir := filepath.Join(tmpRoot, "etc-zypp-repos.d")
+			rwDstDir := filepath.Join(tmpRoot, "tmp-zypp-repos.d")
+
+			Expect(os.MkdirAll(roSrcDir, 0o755)).To(Succeed())
+			origRepoContent := []byte("[SLES-16.0-Install]\nenabled=1\nbaseurl=http://webrepo/SLES/16.0\n")
+			Expect(os.WriteFile(filepath.Join(roSrcDir, "SLES-16.0.repo"), origRepoContent, 0o644)).To(Succeed())
+			// Make source repos.d read-only to simulate -v /etc/zypp:/etc/zypp:ro
+			Expect(os.Chmod(roSrcDir, 0o555)).To(Succeed())
+			DeferCleanup(func() {
+				_ = os.Chmod(roSrcDir, 0o755)
+			})
+
+			origDefault := slesDefaultReposDir
+			origWritable := slesWritableReposDir
+			slesDefaultReposDir = roSrcDir
+			slesWritableReposDir = rwDstDir
+			DeferCleanup(func() {
+				slesDefaultReposDir = origDefault
+				slesWritableReposDir = origWritable
+			})
+
+			// Use the real OS wrapper so the file copy and read-only enforcement are exercised
+			realDM := New(constants.DriverContainerModeSources, cfg, cmdMock, hostMock, wrappers.NewOS()).(*driverMgr)
+
+			generatedRepoName := "container-suseconnect-zypp:SLE-Product-SLES-16.0.repo"
+			generatedRepoContent := []byte("[container-suseconnect-zypp:SLE-Product-SLES-16.0]\nenabled=1\n")
+
+			// Simulate zypper refreshing container-suseconnect-zypp and writing a generated .repo
+			// file into the directory passed via --reposd-dir.
+			cmdMock.EXPECT().RunCommand(ctx, "zypper", "--non-interactive", "--reposd-dir", rwDstDir, "install", "--no-recommends", "gcc13").
+				RunAndReturn(func(_ context.Context, _ string, args ...string) (string, string, error) {
+					reposDir := args[2]
+					writeErr := os.WriteFile(filepath.Join(reposDir, generatedRepoName), generatedRepoContent, 0o644)
+					return "", "", writeErr
+				}).Once()
+
+			// Second zypper call should reuse rwDstDir without wiping the generated .repo file
+			cmdMock.EXPECT().RunCommand(ctx, "zypper", "--non-interactive", "--reposd-dir", rwDstDir, "install", "--no-recommends", "kernel-default-devel=6.12.0-160000.41").
+				Return("", "", nil).Once()
+
+			_, _, err := realDM.installGCCSLES(ctx, 13)
+			Expect(err).NotTo(HaveOccurred())
+
+			err = realDM.installSLESPrerequisites(ctx, "6.12.0-160000.41-default")
+			Expect(err).NotTo(HaveOccurred())
+
+			// Original repo file was copied to the writable directory
+			copiedData, err := os.ReadFile(filepath.Join(rwDstDir, "SLES-16.0.repo"))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(copiedData).To(Equal(origRepoContent))
+
+			// Generated repo file landed in the writable directory and survived the second zypper call
+			genData, err := os.ReadFile(filepath.Join(rwDstDir, generatedRepoName))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(genData).To(Equal(generatedRepoContent))
+
+			// Original read-only directory was not modified
+			srcEntries, err := os.ReadDir(roSrcDir)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(srcEntries).To(HaveLen(1))
+			Expect(srcEntries[0].Name()).To(Equal("SLES-16.0.repo"))
+		})
+	})
+
 	Context("installSLESPrerequisites", func() {
 		BeforeEach(func() {
 			dm = New(constants.DriverContainerModeSources, cfg, cmdMock, hostMock, osMock).(*driverMgr)
 		})
 
+		expectPrepareSLESReposDir := func() {
+			osMock.EXPECT().RemoveAll(slesWritableReposDir).Return(nil)
+			osMock.EXPECT().MkdirAll(slesWritableReposDir, os.FileMode(0o700)).Return(nil)
+			osMock.EXPECT().ReadDir(slesDefaultReposDir).Return([]os.DirEntry{}, nil)
+		}
+
 		It("should install prerequisites for standard SLES kernel", func() {
-			cmdMock.EXPECT().RunCommand(ctx, "zypper", "--non-interactive", "install", "--no-recommends", "kernel-default-devel=5.4.0-42").Return("", "", nil)
+			expectPrepareSLESReposDir()
+			cmdMock.EXPECT().RunCommand(ctx, "zypper", "--non-interactive", "--reposd-dir", slesWritableReposDir, "install", "--no-recommends", "kernel-default-devel=5.4.0-42").Return("", "", nil)
 
 			err := dm.installSLESPrerequisites(ctx, "5.4.0-42-default")
 			Expect(err).NotTo(HaveOccurred())
 		})
 
 		It("should install prerequisites for kernel without -default suffix", func() {
-			cmdMock.EXPECT().RunCommand(ctx, "zypper", "--non-interactive", "install", "--no-recommends", "kernel-default-devel=5.4.0-42").Return("", "", nil)
+			expectPrepareSLESReposDir()
+			cmdMock.EXPECT().RunCommand(ctx, "zypper", "--non-interactive", "--reposd-dir", slesWritableReposDir, "install", "--no-recommends", "kernel-default-devel=5.4.0-42").Return("", "", nil)
 
 			err := dm.installSLESPrerequisites(ctx, "5.4.0-42")
 			Expect(err).NotTo(HaveOccurred())
 		})
 
 		It("should return error when zypper install fails", func() {
+			expectPrepareSLESReposDir()
 			expectedError := errors.New("zypper install failed")
-			cmdMock.EXPECT().RunCommand(ctx, "zypper", "--non-interactive", "install", "--no-recommends", "kernel-default-devel=5.4.0-42").Return("", "", expectedError)
+			cmdMock.EXPECT().RunCommand(ctx, "zypper", "--non-interactive", "--reposd-dir", slesWritableReposDir, "install", "--no-recommends", "kernel-default-devel=5.4.0-42").Return("", "", expectedError)
 
 			err := dm.installSLESPrerequisites(ctx, "5.4.0-42-default")
 			Expect(err).To(HaveOccurred())
@@ -627,14 +758,16 @@ var _ = Describe("Driver", func() {
 		})
 
 		It("should handle complex kernel version with multiple dashes", func() {
-			cmdMock.EXPECT().RunCommand(ctx, "zypper", "--non-interactive", "install", "--no-recommends", "kernel-default-devel=5.4.0-42.1-1").Return("", "", nil)
+			expectPrepareSLESReposDir()
+			cmdMock.EXPECT().RunCommand(ctx, "zypper", "--non-interactive", "--reposd-dir", slesWritableReposDir, "install", "--no-recommends", "kernel-default-devel=5.4.0-42.1-1").Return("", "", nil)
 
 			err := dm.installSLESPrerequisites(ctx, "5.4.0-42.1-1-default")
 			Expect(err).NotTo(HaveOccurred())
 		})
 
 		It("should handle kernel version with no -default suffix", func() {
-			cmdMock.EXPECT().RunCommand(ctx, "zypper", "--non-interactive", "install", "--no-recommends", "kernel-default-devel=5.4.0-42").Return("", "", nil)
+			expectPrepareSLESReposDir()
+			cmdMock.EXPECT().RunCommand(ctx, "zypper", "--non-interactive", "--reposd-dir", slesWritableReposDir, "install", "--no-recommends", "kernel-default-devel=5.4.0-42").Return("", "", nil)
 
 			err := dm.installSLESPrerequisites(ctx, "5.4.0-42")
 			Expect(err).NotTo(HaveOccurred())
@@ -1274,7 +1407,10 @@ var _ = Describe("Driver", func() {
 			cmdMock.EXPECT().RunCommand(ctx, "mkdir", "-p", mock.Anything).Return("", "", nil)
 
 			// Mock installSLESPrerequisites
-			cmdMock.EXPECT().RunCommand(ctx, "zypper", "--non-interactive", "install", "--no-recommends", "kernel-default-devel=5.4.0-42").Return("", "", nil)
+			osMock.EXPECT().RemoveAll(slesWritableReposDir).Return(nil)
+			osMock.EXPECT().MkdirAll(slesWritableReposDir, os.FileMode(0o700)).Return(nil)
+			osMock.EXPECT().ReadDir(slesDefaultReposDir).Return([]os.DirEntry{}, nil)
+			cmdMock.EXPECT().RunCommand(ctx, "zypper", "--non-interactive", "--reposd-dir", slesWritableReposDir, "install", "--no-recommends", "kernel-default-devel=5.4.0-42").Return("", "", nil)
 
 			// SLES builds with doca-kernel-support, like RedHat. The target kernel is named
 			// with --kernel, because kernel-default-devel provides /lib/modules/<ver>/build, and
