@@ -54,6 +54,15 @@ const (
 	moduleMlx5IB   = "mlx5_ib"
 )
 
+// SLES 16's container-suseconnect-zypp service writes generated .repo files into
+// repos.d during zypper refresh. Copy /etc/zypp/repos.d into a writable directory
+// and pass --reposd-dir so zypper works when /etc/zypp is bind-mounted read-only
+// without mutating the host's /etc/zypp/repos.d.
+var (
+	slesDefaultReposDir  = "/etc/zypp/repos.d"
+	slesWritableReposDir = "/tmp/zypp-repos.d"
+)
+
 var kernelModuleNamePattern = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_-]*$`)
 
 // New creates a new instance of the driver manager
@@ -92,6 +101,7 @@ type driverMgr struct {
 	newDriverLoaded bool
 
 	driverBuildIncomplete bool
+	slesReposDir          string
 
 	cmd  cmd.Interface
 	host host.Interface
@@ -752,6 +762,62 @@ func (d *driverMgr) installGCCUbuntu(ctx context.Context, majorVersion int) (str
 	return gccBinary, kernelGCCVer, nil
 }
 
+// prepareSLESReposDir copies /etc/zypp/repos.d into a writable directory inside
+// the container so zypper (and container-suseconnect-zypp on SLES 16+) can write
+// generated .repo files even when /etc/zypp is bind-mounted read-only.
+func (d *driverMgr) prepareSLESReposDir(ctx context.Context) (string, error) {
+	if d.slesReposDir != "" {
+		return d.slesReposDir, nil
+	}
+
+	log := logr.FromContextOrDiscard(ctx)
+
+	if err := d.os.RemoveAll(slesWritableReposDir); err != nil {
+		return "", fmt.Errorf("failed to clean writable SLES repos directory %s: %w", slesWritableReposDir, err)
+	}
+	if err := d.os.MkdirAll(slesWritableReposDir, 0o700); err != nil {
+		return "", fmt.Errorf("failed to create writable SLES repos directory %s: %w", slesWritableReposDir, err)
+	}
+
+	entries, err := d.os.ReadDir(slesDefaultReposDir)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			return "", fmt.Errorf("failed to read SLES repos directory %s: %w", slesDefaultReposDir, err)
+		}
+		log.V(1).Info("SLES default repos directory not found, using empty writable directory", "dir", slesDefaultReposDir)
+	} else {
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			srcPath := filepath.Join(slesDefaultReposDir, entry.Name())
+			dstPath := filepath.Join(slesWritableReposDir, entry.Name())
+			data, readErr := d.os.ReadFile(srcPath)
+			if readErr != nil {
+				return "", fmt.Errorf("failed to read SLES repo file %s: %w", srcPath, readErr)
+			}
+			if writeErr := d.os.WriteFile(dstPath, data, 0o600); writeErr != nil {
+				return "", fmt.Errorf("failed to write SLES repo file %s: %w", dstPath, writeErr)
+			}
+		}
+	}
+
+	d.slesReposDir = slesWritableReposDir
+	log.V(1).Info("Prepared writable SLES repos directory", "src", slesDefaultReposDir, "dst", d.slesReposDir)
+	return d.slesReposDir, nil
+}
+
+// zypperInstall installs a package on SLES using a writable repos.d directory.
+func (d *driverMgr) zypperInstall(ctx context.Context, pkg string) error {
+	reposDir, err := d.prepareSLESReposDir(ctx)
+	if err != nil {
+		return err
+	}
+
+	_, _, err = d.cmd.RunCommand(ctx, "zypper", "--non-interactive", "--reposd-dir", reposDir, "install", "--no-recommends", pkg)
+	return err
+}
+
 // installGCCSLES installs GCC for SLES
 func (d *driverMgr) installGCCSLES(ctx context.Context, majorVersion int) (string, string, error) {
 	log := logr.FromContextOrDiscard(ctx)
@@ -759,8 +825,7 @@ func (d *driverMgr) installGCCSLES(ctx context.Context, majorVersion int) (strin
 	kernelGCCVerBin := fmt.Sprintf("gcc-%d", majorVersion)
 
 	log.V(1).Info("Installing GCC for SLES", "package", kernelGCCVerPackage)
-	_, _, err := d.cmd.RunCommand(ctx, "zypper", "--non-interactive", "install", "--no-recommends", kernelGCCVerPackage)
-	if err != nil {
+	if err := d.zypperInstall(ctx, kernelGCCVerPackage); err != nil {
 		return "", "", fmt.Errorf("failed to install %s: %w", kernelGCCVerPackage, err)
 	}
 
@@ -1104,8 +1169,7 @@ func (d *driverMgr) installSLESPrerequisites(ctx context.Context, kernelVersion 
 	cleanedKernelVer := strings.TrimSuffix(kernelVersion, "-default")
 
 	// Install kernel development package
-	_, _, err := d.cmd.RunCommand(ctx, "zypper", "--non-interactive", "install", "--no-recommends", "kernel-default-devel="+cleanedKernelVer)
-	if err != nil {
+	if err := d.zypperInstall(ctx, "kernel-default-devel="+cleanedKernelVer); err != nil {
 		return fmt.Errorf("failed to install SLES prerequisites: %w", err)
 	}
 
