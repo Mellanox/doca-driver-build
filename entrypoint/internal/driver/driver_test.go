@@ -63,8 +63,13 @@ func expectPrepareGCC(ctx context.Context, cmdMock *cmdMockPkg.Interface,
 		cmdMock.EXPECT().RunCommand(ctx, "update-alternatives", "--install",
 			"/usr/bin/gcc", "gcc", "/usr/bin/gcc-11", "200").Return("", "", nil)
 	case constants.OSTypeSLES:
-		cmdMock.EXPECT().RunCommand(ctx, "zypper", "--non-interactive", "install",
-			"--no-recommends", "gcc11").Return("", "", nil)
+		// The GCC install is the first zypper call in Build, so it prepares the writable
+		// repos dir; the later prerequisites step reuses the cached directory.
+		osMock.EXPECT().RemoveAll(slesWritableReposDir).Return(nil)
+		osMock.EXPECT().MkdirAll(slesWritableReposDir, os.FileMode(0o700)).Return(nil)
+		osMock.EXPECT().ReadDir(slesDefaultReposDir).Return([]os.DirEntry{}, nil)
+		cmdMock.EXPECT().RunCommand(ctx, "zypper", "--non-interactive", "--reposd-dir",
+			slesWritableReposDir, "install", "--no-recommends", "gcc11").Return("", "", nil)
 		cmdMock.EXPECT().RunCommand(ctx, "update-alternatives", "--install",
 			"/usr/bin/gcc", "gcc", "/usr/bin/gcc-11", "200").Return("", "", nil)
 	case constants.OSTypeRedHat:
@@ -1407,9 +1412,7 @@ var _ = Describe("Driver", func() {
 			cmdMock.EXPECT().RunCommand(ctx, "mkdir", "-p", mock.Anything).Return("", "", nil)
 
 			// Mock installSLESPrerequisites
-			osMock.EXPECT().RemoveAll(slesWritableReposDir).Return(nil)
-			osMock.EXPECT().MkdirAll(slesWritableReposDir, os.FileMode(0o700)).Return(nil)
-			osMock.EXPECT().ReadDir(slesDefaultReposDir).Return([]os.DirEntry{}, nil)
+			// (the writable repos dir was already prepared by the GCC install above)
 			cmdMock.EXPECT().RunCommand(ctx, "zypper", "--non-interactive", "--reposd-dir", slesWritableReposDir, "install", "--no-recommends", "kernel-default-devel=5.4.0-42").Return("", "", nil)
 
 			// SLES builds with doca-kernel-support, like RedHat. The target kernel is named
