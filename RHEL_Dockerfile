@@ -103,6 +103,7 @@ ARG D_CONTAINER_VER
 ARG D_OFED_SRC_DOWNLOAD_PATH
 ARG STIG_COMPLIANT
 ARG D_OS
+ARG D_ENABLE_DKMS
 
 # Stage args
 ARG D_OFED_BASE_URL="https://linux.mellanox.com/public/repo/doca/${D_DOCA_VERSION}/SOURCES/mlnx_ofed"
@@ -150,10 +151,19 @@ RUN --mount=type=bind,from=rhsm,source=.,target=/etc/pki/entitlement-host \
     autoconf python3-devel ethtool automake pciutils libtool hostname dracut \
 # Build tools needed by install.pl at runtime (avoids subscription-gated dnf at container start)
     elfutils-libelf-devel kernel-rpm-macros numactl-libs lsof rpm-build patch \
-    gcc make bison flex \
-# DKMS is always installed in the dynamic (sources) image; install.pl is invoked at
+    gcc make bison flex && \
+# DKMS is installed in the dynamic (sources) image; install.pl is invoked at
 # container runtime and may build DKMS-enabled packages. Inherited by driver-builder too.
-    dkms
+# EPEL's dkms requires kernel-64k-devel-matched when kernel-64k-core is installed, and a
+# 64k-page aarch64 DriverToolKit base has the latter but cannot resolve the former (no
+# entitled repos), so the install fails. DKMS is not needed by a precompiled build that
+# does not enable it, so only tolerate the failure when D_ENABLE_DKMS is not "true".
+    if ! dnf install -y --releasever=${RELEASE_VER} dkms; then \
+        if [ "${D_ENABLE_DKMS}" = "true" ]; then \
+            echo "error: dkms could not be installed and D_ENABLE_DKMS=true" >&2 && exit 1; \
+        fi; \
+        echo "WARNING: dkms could not be installed (for example kernel-64k-devel-matched is unavailable on a 64k-page base image); continuing without DKMS" >&2; \
+    fi
 
 # Only restore if we actually swapped in a real directory above; leaves any
 # base image where entitlement-host was already a real directory untouched.
