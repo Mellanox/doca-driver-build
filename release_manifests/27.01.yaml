@@ -1,4 +1,4 @@
-driver_version: 27.01-025000-0
+driver_version: 27.01-030000-0
 doca_version: 4.0.0
 precompiled:
 - os: ubuntu26.04
@@ -6,31 +6,31 @@ precompiled:
   - amd64
   - arm64
   kernels:
-  - 7.0.0-1017-oracle
-  - 7.0.0-1021-aws
-  - 7.0.0-1024-azure
-  - 7.0.0-48-generic
+  - 7.0.0-1021-oracle
+  - 7.0.0-56-generic
   - 7.3.0-1003-nvidia
+  - 7.3.0-1008-azure
+  - 7.3.0-1009-aws
 - os: ubuntu24.04
   archs:
   - amd64
   - arm64
   kernels:
-  - 6.8.0-155-generic
-  - 7.0.0-1020-azure
-  - 7.0.0-1020-oracle
+  - 6.8.0-163-generic
   - 7.0.0-1021-aws
-  - 7.0.0-1027-nvidia
+  - 7.0.0-1021-oracle
+  - 7.0.0-1027-azure
+  - 7.0.0-1028-nvidia
 - os: ubuntu22.04
   archs:
   - amd64
   - arm64
   kernels:
-  - 5.15.0-208-generic
-  - 6.8.0-1070-nvidia
-  - 6.8.0-1071-oracle
-  - 6.8.0-1073-aws
-  - 6.8.0-1077-azure
+  - 5.15.0-217-generic
+  - 6.8.0-1073-nvidia
+  - 6.8.0-1074-oracle
+  - 6.8.0-1076-aws
+  - 6.8.0-1078-azure
 dynamically_compiled:
 - os: ubuntu26.04
   archs:
